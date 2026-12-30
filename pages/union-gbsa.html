@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#123f3b">
+  <title>Union GBSA 优化详解 · C8 与 C4 的稀疏注意力 | Qwen Extreme Performance</title>
+  <meta name="description" content="通过可交互的块并集、掩码、内存布局和分块耗时图，解读 Qwen4 C8 与 C4 的 128K Prefill 优化和 C4 16K Decode 实测。">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="stylesheet" href="../assets/union-gbsa.css">
+  <script defer src="../assets/union-gbsa.js"></script>
+</head>
+<body id="top">
+<div class="mast wrap">
+  <a class="home" href="../index.html"><img src="../favicon.svg" alt="" width="29" height="29">Qwen 极限性能档案馆</a>
+  <nav aria-label="相关页面"><a href="../c8.html">C8 报告</a><a href="../c4.html">C4 报告</a><a href="#sources">数据与源码 ↘</a></nav>
+</div>
+<main>
+  <header class="hero wrap">
+    <div>
+      <div class="kicker">QWEN4-35B-A3B　/　ASCEND 950DT</div>
+      <h1>Union GBSA<span>稀疏注意力如何提速</span></h1>
+      <p>相邻 Query 往往会选中同一批 KV 块。Union 将这些块合并读取，再用掩码保留各行的可见范围。接下来，C8 与 C4 还要解决同一个问题——怎样把分散的块连续送进计算核？</p>
+      <div class="intro-links"><a class="primary" href="#union">从一组 Query 看起 ↓</a><a href="#evidence">直接看实测</a></div>
+    </div>
+    <figure class="hero-figure" aria-label="交互示例，调整三条查询的块重叠度">
+      <div class="row">
+        <b>KV 块并集</b>
+        <div class="switch" role="group" aria-label="选中块的重叠度" id="overlap">
+          <button aria-pressed="false" data-index="0">无重叠</button>
+          <button aria-pressed="true" data-index="1">部分</button>
+          <button aria-pressed="false" data-index="2">完全</button>
+        </div>
+      </div>
+      <svg id="flow" viewBox="0 0 480 192" role="img" aria-label="三条 Query 的 12 次选块汇聚为 7 个不同的块">
+        <text x="240" y="90" fill="white" text-anchor="middle">Q0、Q1、Q2 各选 4 块，共 7 个不同的块</text>
+      </svg>
+      <figcaption aria-live="polite"><span id="flowCount">12 次选块 → 7 个不同的块</span><strong id="flowPct">少 41.7%</strong></figcaption>
+      <small>色条表示哪些 Query 选中该块。减少的是块数，不代表耗时降幅。</small>
+    </figure>
+  </header>
+  <div class="chapters">
+    <nav class="wrap" aria-label="文章目录">
+      <a href="#union"><i>01</i> 并集与掩码</a>
+      <a href="#layout"><i>02</i> KV 布局</a>
+      <a href="#prefill"><i>03</i> C8 / C4 内核</a>
+      <a href="#evidence"><i>04</i> Prefill 实测</a>
+      <a href="#decode"><i>05</i> Decode 实测</a>
+      <a href="#sources"><i>06</i> 复核</a>
+    </nav>
+  </div>
+
+  <div class="wrap">
+    <div class="key">
+      <div><span>C8 · 128K Prefill</span><b>−43.4%</b><small>1,141.80 → 646.78 ms / 请求</small></div>
+      <div><span>C4 · 128K Prefill</span><b>−34.7%</b><small>966.44 → 630.68 ms / 请求</small></div>
+      <div><span>C4 · 16K Decode</span><b>−53.8%</b><small>11.35 → 5.24 ms / 步</small></div>
+    </div>
+    <p class="caption">上述数值均为 GBSA 核心与对应元数据准备核的累计时间。Prefill 对比两套已有 Union 的实现，Decode 从逐行计算开始。三组数字均未计入 KV 写入和 Q 量化，不能直接换算为整网加速比。</p>
+
+    <section id="union">
+      <div class="kicker">01　/　UNION &amp; MASK</div>
+      <h2>共享 KV，每行仍有自己的可见范围</h2>
+      <p class="intro">在这套 Qwen4 配置中，Indexer 给每个 Query 选出最多 512 个稀疏块，每块含 4 个连续 token。GBSA（Generic Block Sparse Attention）只在这些位置及必要的尾部位置上做注意力计算。</p>
+      <div class="pair">
+        <div>
+          <h3>第一步，找出可以共享的块</h3>
+          <p>把同一请求的相邻 Query 分为一组，对它们的块号排序、去重。设第 <em>i</em> 行选中的块集合为 Sᵢ，逐行访问需要处理 Σ|Sᵢ| 个块，合并后只需定位 |∪Sᵢ| 个不同的块。页表再把逻辑块号翻译成物理地址。</p>
+          <p>Prefill 每组取 <b>4 条 Query</b>，Decode 验证阶段取 <b>3 条 Query</b>。这里的组大小 G 与每个稀疏块含 4 个 token 是两个独立参数。</p>
+          <h3>第二步，逐行恢复注意力语义</h3>
+          <p>对并集中的每个 token，只有本行选中了对应块、且该位置在因果边界内，掩码才允许它参与 softmax。尾块未填满的部分也必须屏蔽。否则，其他 Query 选中的 token 会改变这一行的归一化分母。</p>
+        </div>
+        <figure class="plate mask">
+          <div class="figure-label">EXACT MASK　/　尾块示例</div>
+          <h3>块 8 含位置 32–35</h3>
+          <div class="matrix" role="img" aria-label="Q0 选中块 8，只能看位置 32、33；Q1 未选中；Q2 可看全部四个位置">
+            <span>位置</span><span>32</span><span>33</span><span>34</span><span>35</span>
+            <b>Q0</b><i class="on">1</i><i class="on">1</i><i>0</i><i>0</i>
+            <b>Q1</b><i>0</i><i>0</i><i>0</i><i>0</i>
+            <b>Q2</b><i class="on">1</i><i class="on">1</i><i class="on">1</i><i class="on">1</i>
+          </div>
+          <figcaption>Q0 选中块 8，但只可见到位置 33。Q1 没选中这个块。Q2 选中了它，且已能看到位置 35。</figcaption>
+          <div class="equation">mask(i, b, j) = [b ∈ Sᵢ] ∧ [4b + j &lt; visibleᵢ]</div>
+        </figure>
+      </div>
+      <aside><b>什么时候不划算？</b> 如果几行几乎不重叠，并集就会变大。每行都要处理更多随后被掩掉的位置，还要支付排序、生成掩码和分块对齐的代价。扩大 G 之前，应同时检查并集长度分布、工作区容量和尾部精度。</aside>
+    </section>
+
+    <section id="layout">
+      <div class="kicker">02　/　PREFILL · KKVV-NZ</div>
+      <h2>让同一维度段跨 token 连续存放</h2>
+      <p class="intro">标准 HND 布局下，同一 KV Head 的一个 token 先存完 256 个维度，再轮到下一个 token。计算核若要跨 token 读取同一段维度，会反复跨过暂时用不到的数据。KKVV-NZ 在写缓存时先做一次重排。</p>
+      <figure class="plate layout-fig">
+        <div class="row">
+          <h3>一个 K Head 的物理顺序</h3>
+          <div class="switch" id="format" role="group" aria-label="选择 KV 精度">
+            <button data-format="C8" aria-pressed="true">C8 · MXFP8</button>
+            <button data-format="C4" aria-pressed="false">C4 · MXFP4</button>
+          </div>
+        </div>
+        <p class="caption">每格 32 B。选一段维度，观察同一段在 Token 0–3 中的位置。</p>
+        <div class="stripes" id="stripes" role="group" aria-label="选择维度区间"></div>
+        <div class="layout-panels">
+          <div><strong>HND</strong><span id="stride">相隔 256 B</span><div class="tiles" id="hnd"></div></div>
+          <div><strong>KKVV-NZ</strong><span>连续，相隔 32 B</span><div class="tiles" id="nz"></div></div>
+        </div>
+        <figcaption id="layoutResult" aria-live="polite">C8 下每个 token 拆为 8 段。每段跨 128 个 token 构成一条 4 KiB 的条带。</figcaption>
+      </figure>
+      <p>图中缩短了 token 轴。实际每页包含 128 个 token，按 <code>K₀ → V₀ → K₁ → V₁</code> 存储。对 K 而言，页内的单个 Head 从 <code>[128, 段数, 32 B]</code> 改排为 <code>[段数, 128, 32 B]</code>。同一条带恰好占 4 KiB，可以连续搬运。</p>
+      <div class="table-wrap" tabindex="0" aria-label="两种精度下的页布局">
+        <table>
+          <thead><tr><th>每页 2 个 KV Head</th><th>每段维度</th><th>每 Head 的条带</th><th>K + V 数据 / 页</th><th>页地址偏移</th></tr></thead>
+          <tbody><tr><td>C8 · MXFP8</td><td>32</td><td>8 K + 8 V</td><td>128 KiB</td><td>page × 2¹⁷</td></tr>
+          <tr><td>C4 · MXFP4</td><td>64</td><td>4 K + 4 V</td><td>64 KiB</td><td>page × 2¹⁶</td></tr></tbody>
+        </table>
+      </div>
+      <p class="caption">不含 scale。相同精度的重排保持元素总量不变。若还要为原生 Decode 保留标准缓存，独立的影子缓存会额外占用显存并产生写入开销。C4 的 V 在条带内还会交换半字节，见下节。</p>
+    </section>
+
+    <section id="prefill">
+      <div class="kicker">03　/　PREFILL · DIRECT-ELF</div>
+      <h2>同样的并集，两种不同的瓶颈</h2>
+      <p class="intro">在单请求的 8,192 行 chunk 上，每 4 行合并为一组，共 2,048 组。Direct-ELF 让框架直接调度单独编译的设备核。下面按数据流拆解它们的职责。</p>
+      <ol class="sequence">
+        <li><b>写 KV</b><span>根据槽位写入分条带的页，必要时保留原布局。</span></li>
+        <li><b>构建 Union</b><span>向量核合并块号，生成每行逐 token 的掩码。</span></li>
+        <li><b>打包元数据</b><span>把页表和块号变成可直接搬运的连续片段描述符。</span></li>
+        <li><b>计算注意力</b><span>矩阵核算 QKᵀ 和 PV，向量核施加掩码并做在线 softmax。</span></li>
+      </ol>
+      <p>每个 KV Head 对应 8 个 Query Head。把 4 条 Query 放到一组，可以让 4 × 8 = 32 行共同使用这个 Head 的 K 和 V。矩阵核可以在这 32 行间复用同一块数据。代价是并集越大，需要掩掉的无效乘加就越多。</p>
+      <article class="track" id="c8">
+        <div><span class="badge">C8</span><h3>让计算核少等数据</h3><p>MXFP8 · 128 KiB / 页</p><a href="./gbsa-direct-elf-c8.html">C8 实验记录 ↗</a></div>
+        <div>
+          <h4>分离缓存，消除层间耗时的异常波动</h4>
+          <p>早期实验中，奇数层每次要 3.61–3.65 ms，偶数层只要 2.43–2.55 ms。将 NZ 数据放到独立的影子缓冲区（Shadow Slab）后，各层集中在 2.39–2.51 ms。地址映射引起的存储体冲突是一种解释，计时本身不能判定具体冲突位置。</p>
+          <div class="delta"><span>该轮核心累计</span><b>528.78 → 428.60 ms</b><em>节省 100.18 ms</em></div>
+          <h4>让向量核生成描述符，按需读取 K 的缩放因子</h4>
+          <p>将并集和元数据打包放到设备向量核（AIV）上。任务按 8 个查询组切分，让 56 个向量核分担工作。移除单独的 K scale 中间表，核心按页直接取 scale，省去一次中间写回和后续读取。Q 的 scale 由轻量打包核准备。</p>
+          <div class="delta"><span>打包核累计</span><b>38.98 → 26.14 ms</b><em>下降 32.9%</em></div>
+          <h4>分批搬运掩码，给长上下文留出容量</h4>
+          <p>每个 tile 容纳 32 个稀疏块。上限从 24 个 tile 扩到 44 个，可容纳的块从 768 增至 1,408。掩码以 11 个 tile 为一批，双缓冲让下一批的搬运与当前计算重叠。</p>
+          <div class="delta"><span>该轮核心累计</span><b>643.14 → 603.72 ms</b><em>下降 6.1%</em></div>
+        </div>
+      </article>
+      <article class="track" id="c4">
+        <div><span class="badge">C4</span><h3>减少解包、转置和同步</h3><p>MXFP4 · 64 KiB / 页</p><a href="./c4-overview.html">C4 迭代记录 ↗</a></div>
+        <div>
+          <h4>先把 V 的半字节配对，再转置</h4>
+          <p>FP4 每字节装两个值。原本配对的是同一 token 的相邻维度。写入影子页时，改为配对相邻 token 的同一维度，保留原有 4 位编码。这样 PV 使用的 V 转置就可以用向量交织指令 <code>vintlv</code> 批量完成。</p>
+          <div class="nibble">
+            <div><small>重排前 · 每框 1 B</small><b><i>a₀</i><i>a₁</i></b><b><i>b₀</i><i>b₁</i></b></div>
+            <span>→</span>
+            <div><small>重排后 · 每框 1 B</small><b><i>a₀</i><i>b₀</i></b><b><i>a₁</i><i>b₁</i></b></div>
+          </div>
+          <p class="caption">a、b 为相邻 token，下标为维度。重排不需要第二次量化。</p>
+          <h4>用节省的片上空间预载掩码</h4>
+          <p>KV 暂存区从 128 KiB 减到 64 KiB，片上统一缓冲区（UB）能在任务开始时装下约 22 KiB 的掩码。v11b 减掉每 tile 19 次读写屏障中的 16 次，v11c 再把 K scale 重排和 V 转置放进同一次向量函数调用。静态的 V 分通道缩放可以推迟到输出阶段，只做一次。</p>
+          <h4>一遍遍历同时定位 KV 和 K scale</h4>
+          <p>两者使用相同的稀疏片段。12B 补丁让同一组描述符同时驱动两路搬运，减少重复的地址计算和循环控制。这里有直接的 Stage 3 计时对照。</p>
+          <div class="delta"><span>12B 核心累计</span><b>771.48 → 591.75 ms</b><em>下降 23.3%</em></div>
+          <p>29B 补丁又把片段计数表的 DMA 步长从 176 B 调整至 192 B，满足 32 B 对齐。有效字节数仍是 <code>4 × ntiles</code>。该轮每请求另省 8.52 ms。</p>
+        </div>
+      </article>
+      <aside><b>边界要单独验证。</b> 4 行各选 512 块，极端情况下并集可达 2,048 块，超出 1,408 的配置。上线前要检查溢出并回退或扩容，不能静默截断。公开 C8 封装默认要求单请求、Q 为 [8192,16,256]、KV 长度大于 16K 且不超过 128K。<a href="https://github.com/Karryking3/Qwen_Extreme_Performance/blob/main/scripts/producer_r2s2b_all19_dense_clean_c3.sh">归档启动脚本</a>把 KV 下限调到 0，第一块也能走专用路径。这些形状检查本身不能保证并集长度。C4 试过 G=8，修复掩码越界后反而慢于 G=4。</aside>
+      <p class="caption">以上小实验来自不同迭代窗口，不能把各项节省的毫秒数相加。准确率回归覆盖 128K NIAH 和 GSM8K 各 5 条，覆盖范围见两份实验记录。</p>
+    </section>
+
+    <section id="evidence">
+      <div class="kicker">04　/　128K PREFILL · PROFILING</div>
+      <h2>长上下文里，时间省在了哪里？</h2>
+      <p class="intro">这里的参照是已经生成 Union 的 CANN 实现。两组都在预热后跑一条 128K 请求，分 16 个 chunk，每块调用 11 次主核。单独比较主核，再加回元数据，就能看出准备阶段的代价。</p>
+      <figure class="plate chart" id="curve">
+        <div class="row">
+          <h3>每个 chunk 的累计时间</h3>
+          <div class="switch" id="series" role="group" aria-label="选择 Prefill 精度">
+            <button data-series="C8" aria-pressed="true">C8</button><button data-series="C4" aria-pressed="false">C4</button>
+          </div>
+        </div>
+        <div class="row legend">
+          <span><i class="dot base"></i>CANN Union　<i class="dot fast"></i>Direct-ELF</span>
+          <label><input type="checkbox" id="includeMeta" checked> 包含元数据</label>
+        </div>
+        <div id="bars"></div>
+        <div class="row readout" id="readout" aria-live="polite"></div>
+        <figcaption>选择柱组查看该段耗时。每组横轴标记 chunk 序号，纵轴从 0 开始，单位 ms。完整数据可在文末下载。</figcaption>
+      </figure>
+      <div class="table-wrap" tabindex="0" aria-label="Prefill 128K 分项性能">
+        <table>
+          <thead><tr><th>精度 / 实现</th><th>主核 μs/次</th><th>主核 ms</th><th>元数据 ms</th><th>合计 ms</th><th>主核 MFU</th><th>GM MBU</th></tr></thead>
+          <tbody>
+            <tr><td>C8 · CANN Union</td><td>5,969.20</td><td>1,050.58</td><td>91.22</td><td>1,141.80</td><td>6.05%</td><td>29.77%</td></tr>
+            <tr class="best"><td>C8 · Direct-ELF</td><td>3,422.81</td><td>602.41</td><td>44.36</td><td>646.78</td><td>10.55%</td><td>66.20%</td></tr>
+            <tr><td>C4 · CANN Union</td><td>4,960.91</td><td>873.12</td><td>93.31</td><td>966.44</td><td>3.64%</td><td>20.10%</td></tr>
+            <tr class="best"><td>C4 · Direct-ELF</td><td>3,319.17</td><td>584.17</td><td>46.50</td><td>630.68</td><td>5.44%</td><td>40.47%</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">每行 176 次主核、两类元数据核各 176 次。对照组采自 1P1D 的 P 侧，Direct-ELF 采自独立 P，物理卡、框架和其他优化也有差异。CANN 尾块为 8,191 行，Direct-ELF 按 8,192 行估算。表中为跨环境观察，不能把全部差值归给单个补丁。</p>
+      <p>长上下文让两者差距扩大。C8 第一个 chunk 含元数据只省 0.88 ms，到最后一个 chunk 已省 63.50 ms。切换到仅主核还能看到，C8 第一块从 20.26 增至 22.95 ms，短序列不一定受益。</p>
+      <div class="pair insights">
+        <div><h3>主核贡献了大部分时间差</h3><p>C8 总计少用 495.02 ms，其中主核少用 448.17 ms，约占 91%。C4 总计少用 335.76 ms，主核贡献 288.95 ms，约占 86%。两种精度的元数据准备各省约 47 ms。</p></div>
+        <div><h3>GM 访问量增加，为什么仍更快？</h3><p>C8 主核的 GM 读写估计从 1,376 GB 增至 1,754 GB，平均处理速率却从 1.31 升至 2.91 TB/s。更连续的搬运和流水重叠可以提高处理速率。两条路径都已有 Union，GM 还包含缓存命中，不能从此推断 HBM 流量下降。</p></div>
+      </div>
+    </section>
+
+    <section id="decode">
+      <div class="kicker">05　/　16K DECODE · MXFP4</div>
+      <h2>只剩一条 Query，为什么还能提速？</h2>
+      <p class="intro">这里单独看 C4 的 Decode 实验，C8 的 128K Prefill 数据不参与比较。固定并发 112、输入 16K、输出 1K，MTP 每次提出两个候选。一次解码步中，10 次主模型验证和第 1 次 MTP 都处理 336 行，即每个请求 3 条 Query；第 2 次 MTP 只处理 112 行。后者可以帮助判断收益是否依赖 Query 之间的复用。</p>
+      <div class="table-wrap" tabindex="0" aria-label="C4 三条和一条 Query 的对照">
+        <table>
+          <thead><tr><th>主核单次均值</th><th>逐行基线</th><th>HND Union</th><th>Block4 + 专用核</th></tr></thead>
+          <tbody>
+            <tr><td>3 Q · T=336</td><td>975.65 μs</td><td>591.54 μs</td><td>308.90 μs</td></tr>
+            <tr><td>1 Q · T=112</td><td>395.62 μs</td><td>390.75 μs</td><td>208.82 μs</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pair insights">
+        <div><h3>第一轮，复用同一请求的 KV</h3><p>保持 HND 布局，在步首准备公共元数据并复用工作区。每层仍要按自己的索引排序、去重和构建掩码。3 Q 主核减少 <b>39.4%</b>，单 Q 只减少 <b>1.2%</b>，与多行之间共享读取的预期一致。</p></div>
+        <div><h3>第二轮，改变块内的物理顺序</h3><p>Block4 和专用内核一起上线后，3 Q 又减少 <b>47.8%</b>，单 Q 也减少 <b>46.6%</b>。单 Q 无法跨行复用，所以后半段收益还来自数据供给和内核执行路径。现有对照没有把二者单独隔离。</p></div>
+      </div>
+      <figure class="plate">
+        <div class="figure-label">BLOCK4　/　单个 KV HEAD · 512 B</div>
+        <h3>只改 K 的 4-token 小块，V 保持原样</h3>
+        <div class="block-diagram">
+          <div><b>HND</b><small>每行先排完 4 段</small><div class="mini" id="before"></div></div>
+          <div class="arrow">→</div>
+          <div><b>Block4</b><small>每段连续排 4 行</small><div class="mini" id="after"></div></div>
+        </div>
+        <figcaption>按从左到右、从上到下的顺序读取。每格 32 B，数字是 token，字母是维度段。例如 0A、1A、2A、3A 在 Block4 中组成连续的 128 B。</figcaption>
+      </figure>
+      <p>Prefill 的 NZ 重排覆盖整页，Decode 的 Block4 只在每 4 个 token 内交换两个轴。V 继续用 HND，K scale 保持每 token 8 B。P 端在传输前转换 K，命中前缀缓存时要保证 P 读回的是正确布局；D 端按 Block4 增量写入。两端必须对同一页的布局达成一致。</p>
+      <p>排序核用 <code>(block_id &lt;&lt; 2) | lane</code> 同时编码块号和 Query 行号。每行 512 项，三行共 1,536 项，另加尾块，填充到 2,048 个槽位后交给向量核排序。同块条目变为相邻项，按位或合并行标记，再按各自的可见长度裁掉尾部，得到主核使用的掩码和物理片段。这个准备过程也要计时。</p>
+      <figure class="plate split-time">
+        <div class="row"><h3>每个 Decode 步的设备耗时</h3><span class="caption">ms / step</span></div>
+        <div class="legend"><i class="dot fast"></i>主核　<i class="dot meta"></i>对应准备核</div>
+        <div class="time-row"><span>逐行基线</span><div><i style="width:98.08%"></i><i style="width:1.92%"></i></div><b>11.35</b></div>
+        <div class="time-row"><span>HND Union</span><div><i style="width:60.79%"></i><i style="width:5.70%"></i></div><b>7.54</b></div>
+        <div class="time-row"><span>Block4</span><div><i style="width:31.79%"></i><i style="width:14.40%"></i></div><b>5.24</b></div>
+        <figcaption>逐行基线和 HND Union 各采 42 步，Block4 采 16 步。三者每步 12 次主核，包含 MTP。准备核按版本分别计入行准备、Union 排序与去重，或 Block4 排序与描述符构建。</figcaption>
+      </figure>
+      <h3>主核快了 3.09 倍，加回准备阶段后是 2.16 倍</h3>
+      <p>三代主核单次均值为 927.32、574.81、300.56 μs。Block4 的排序和元数据每次另需 136.18 μs，占两阶段合计时间的 <b>31.2%</b>。继续压缩排序和描述符生成时间，会直接影响整条路径的收益。</p>
+      <div class="table-wrap" tabindex="0" aria-label="Block4 的主模型和 MTP 耗时及效率">
+        <table>
+          <thead><tr><th>Block4</th><th>调用组数</th><th>排序 μs</th><th>主核 μs</th><th>合计 μs</th><th>主核 MFU</th><th>逻辑 MBU</th></tr></thead>
+          <tbody>
+            <tr><td>主模型</td><td>160</td><td>140.97</td><td>307.78</td><td>448.75</td><td>2.42%</td><td>28.01%</td></tr>
+            <tr><td>MTP 第 1 轮</td><td>16</td><td>143.51</td><td>320.10</td><td>463.61</td><td>2.33%</td><td>26.94%</td></tr>
+            <tr><td>MTP 第 2 轮</td><td>16</td><td>80.94</td><td>208.82</td><td>289.76</td><td>1.19%</td><td>13.76%</td></tr>
+            <tr class="best"><td>全部</td><td>192</td><td>136.18</td><td>300.56</td><td>436.74</td><td>2.34%</td><td>27.09%</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">Decode 缺少 GM 读写计数器。逻辑 MBU 按独立 Query 的有效数据需求估算，未扣除共享 KV，不能用它来推断实际 HBM 占用，也不能和 Prefill 的 GM MBU 直接比较。</p>
+      <details>
+        <summary>后续窗口与独立回放，为什么数字不同？</summary>
+        <p>后续的 16 步整网窗口同样记录了 192 次 Block4 核心和 192 次排序，分别为 279.15 和 135.60 μs，合计 4.98 ms/步。其他算子与 MTP 采信条件也有变化，因此保留它作为独立观察。</p>
+        <p>另一次单算子测试构造了高重叠的索引，每个请求 3 行各选 512 块，相邻行平移 38 块，并集仅 588 块。15 轮、每轮 20 次的 NPU Event 测得，Stage 3 从 182.73 降到 172.65 μs（v4），Stage 2+3 的 P50 从 268.19 降到 257.71 μs。人工输入的重叠度不能代表真实请求分布。</p>
+      </details>
+    </section>
+
+    <section id="sources">
+      <div class="kicker">06　/　MEASUREMENT &amp; SOURCE</div>
+      <h2>如何复核这些数字</h2>
+      <p>先锁定模型、精度、并发和同一批索引。对拍每行可见的 token 集合，再检查跨页、尾块、低重叠和容量上限。计时分开记录 KV 写入、Q 量化、元数据和注意力核心。只有关闭 profiler 后的整网压测，才能回答吞吐和时延是否改善。</p>
+      <details>
+        <summary>MFU、GM MBU 和逻辑 MBU 如何计算</summary>
+        <p>有效 MFU 用 QKᵀ 与 PV 的有效 FLOP 除以主核耗时和峰值。每行按 4 × 16 头 × 256 维 × 有效 KV 长度计，MXFP8 和 MXFP4 分别取 756 和 1,512 TFLOPS。Prefill 逐行取最多 512 个四元块并计入可见尾部，Decode 近似取 2,048 个位置。各自按总工作量和总耗时计算，未将填充或被掩掉的计算记为有效 FLOP。</p>
+        <p>两种 MBU 均按 4 TiB/s 归一化。Prefill 用 AIC 与 AIV 的主存带宽计数分别乘总周期、除以 1.65 GHz 后合并读写，可能含 L2 流量。Decode 为保持基线一致，每个 Q 按 2,048 × 2 个 KV Head × 2 份 K/V × 136 B，加上 16 × 136 B 的 Q、16 × 256 × 2 B 的输出与 2 × 512 × 4 B 的索引估算。此模型未体现静态 V scale 复用和实际工作区访问。</p>
+        <p>设备时间为 kernel 时长求和，允许重叠。Prefill 不含 KV 写入、Q 量化和独立 Q scale 打包。Decode 也排除 AI CPU 和通用框架算子。整站 C8、C4 的端到端吞吐还包括 TGR、MoE、GDN 等改动，不能归为 GBSA 的单项收益。</p>
+      </details>
+      <div class="sources">
+        <div><h3>脱敏实测数据</h3>
+          <a href="../assets/gbsa-prefill.csv" download>128K Prefill · 逐 chunk CSV ↓</a>
+          <a href="../assets/gbsa-decode.csv" download>16K Decode · 分阶段 CSV ↓</a>
+        </div>
+        <div><h3>MXFP8 实现</h3>
+          <a href="https://github.com/Karryking3/Qwen_Extreme_Performance/blob/main/optimizations/qwen4-35b-a3b_c8_ascend950dt_128k-purep/01-gbsa-direct-elf-c8/cc_meta_union_kernel_v8d.asc">Union 与 exact mask ↗</a>
+          <a href="https://github.com/Karryking3/Qwen_Extreme_Performance/blob/main/optimizations/qwen4-35b-a3b_c8_ascend950dt_128k-purep/01-gbsa-direct-elf-c8/q4_gbsa_kkvv_nz.py">缓存、调度与回退条件 ↗</a>
+        </div>
+        <div><h3>MXFP4 实现</h3>
+          <a href="https://github.com/Karryking3/Qwen_Extreme_Performance/tree/main/optimizations/qwen4-35b-a3b_c4_ascend950dt_128k-purep/01-gbsa-mxfp4-direct-elf">V 重排与 12B、29B 补丁 ↗</a>
+          <a href="https://github.com/Karryking3/Qwen_Extreme_Performance/blob/main/optimizations/qwen4-35b-a3b_c4_ascend950dt_128k-purep/01-gbsa-mxfp4-direct-elf/c4_r2_s2b_full16_mxfp4_v11c.py">v11c 向量转置与计算核 ↗</a>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<footer class="wrap"><div class="foot-inner"><a href="../index.html">← 档案馆首页</a><a href="#top">回到顶部 ↑</a></div></footer>
+</body>
+</html>

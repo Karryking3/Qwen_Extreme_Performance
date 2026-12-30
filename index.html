@@ -35,6 +35,13 @@
       padding: 32px; text-align: center; color: var(--muted);
       background: var(--paper); border: 1px dashed var(--line); border-radius: 12px;
     }
+    .feature { display:flex; gap:18px; align-items:center; margin:6px 0 18px; padding:17px 22px; text-decoration:none; background:#103b37; color:#f4fffa; border-radius:12px; }
+    .feature svg { width:78px; flex:none; }
+    .feature strong,.feature small { display:block; }
+    .feature small { color:#c6dfda; }
+    .feature b { margin-left:auto; font-size:14px; color:#a3efd6; white-space:nowrap; }
+    .feature:hover b { text-decoration:underline; }
+    @media (max-width:640px) { .feature { padding:14px; gap:12px; } .feature b { display:none; } .feature svg { width:46px; } }
   </style>
 </head>
 <body>
@@ -54,6 +61,16 @@
       <a href="./catalog.json">catalog.json</a>
     </nav>
   </header>
+
+  <a class="feature" href="./pages/union-gbsa.html">
+    <svg viewBox="0 0 78 54" fill="none" aria-hidden="true">
+      <path d="M10 10 Q10 28 27 44 M39 10 Q39 28 27 44 M39 10 Q39 28 51 44 M68 10 Q68 28 51 44" stroke="#9bd8ce" stroke-width="1.6"/>
+      <rect x="1" y="2" width="18" height="14" rx="3" fill="#85ead0"/><rect x="30" y="2" width="18" height="14" rx="3" fill="#9dc7ff"/><rect x="59" y="2" width="18" height="14" rx="3" fill="#ffd08c"/>
+      <rect x="18" y="38" width="18" height="14" rx="3" fill="#f2f9f6"/><rect x="42" y="38" width="18" height="14" rx="3" fill="#f2f9f6"/>
+    </svg>
+    <span><strong>Union GBSA · C8 与 C4 的稀疏注意力优化</strong><small>交互拆解 KV 复用与布局，对照 128K Prefill 和 16K Decode 实测。</small></span>
+    <b>阅读专题 →</b>
+  </a>
 
   <section class="kpi-grid" aria-label="档案馆全局统计" id="global-kpis">
     <div class="kpi-card highlight">

@@ -6,6 +6,7 @@
 团队级 **Qwen 系列大模型推理极限性能实践、实测数据、算子优化武器库与淘汰实验避坑记录** 的公开归档仓库。
 
 - **团队总览门户（GitHub Pages）**：https://karryking3.github.io/Qwen_Extreme_Performance/
+  - **[Union GBSA 技术专题](https://karryking3.github.io/Qwen_Extreme_Performance/pages/union-gbsa.html)** · C8 / C4 的 128K Prefill 和 C4 的 16K Decode，含布局交互图、分段耗时和脱敏 CSV
   - **C4 (W4A4C4 · MXFP4) 专题**：https://karryking3.github.io/Qwen_Extreme_Performance/c4.html
   - **C8 (W4A8C8 · MXFP8) 专题**：https://karryking3.github.io/Qwen_Extreme_Performance/c8.html
 - **3 分钟归档指南**：[CONTRIBUTING.md](./CONTRIBUTING.md)
