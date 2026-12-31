@@ -23,7 +23,7 @@
     },
     "qwen4-35b-a3b_c4_ascend950dt_16k-pured": {
       "kv_type": "W4A4C4 (MXFP4)",
-      "page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md",
+      "page": "./c4-pured.html",
       "achieved_raw_tps": 9573.43,
       "speedup_vs_baseline": 1.5871,
       "accuracy": "5/5 byte-exact arithmetic (real sampling) · 448/448 0 failures · real MTP accept rate 85.598%",
@@ -220,7 +220,7 @@
       "kv_type": "W4A4C4 (MXFP4)",
       "hardware": "Ascend950DT (28 AIC / 56 AIV, 1650 MHz)",
       "scenario": "16K Pure-D (1P1D, C=112, MTP=2, RecoverSSM)",
-      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md",
+      "report_page": "./c4-pured.html",
       "repo_path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured",
       "environment": {
         "cann_or_driver": "CANN 9.3.0.P253",
@@ -348,7 +348,7 @@
       "gain": "累计净省 >14 ms/step",
       "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/01-neon-direct-elf-patches",
       "summary": "涵盖 P+D 联动 Block4-Contiguous MXFP4 双 Direct-ELF、GDN Lazy Verify 纯 AscendC MIX 核、42 层 MoE 尾核融合、TGR v6 4-Channel 流水与 12 层 QSA 前端四合一纯 56-AIV Direct-ELF。",
-      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md"
+      "report_page": "./c4-pured.html"
     },
     {
       "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
@@ -360,7 +360,7 @@
       "gain": "#16 (-1.214 ms/step) + #18 (-0.731 ms/step)",
       "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/02-astra-framework-patches",
       "summary": "涵盖固定采信率评测开关、QLIV2 放开 MTP=2 64-state 配对、SharedExpert 双流重叠、QSA 连续分平面、GDN 条件 empty_like、PLE 2048 向量化，以及仅作用于 MTP Draft lm_head 的 MXFP8 量化（Target 100% 无损）。",
-      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md"
+      "report_page": "./c4-pured.html"
     },
     {
       "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
@@ -372,7 +372,7 @@
       "gain": "全链路 Top-25 算子演进追踪",
       "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/03-profiling-snapshots",
       "summary": "记录 Champion #9 (37.18 ms/step)、#15 (32.39 ms/step)、#18 (30.44 ms/step) 的 16-step 满批 C=112 Top-25 算子耗时。",
-      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md"
+      "report_page": "./c4-pured.html"
     },
     {
       "case_id": "qwen4-35b-a3b_c8_ascend950dt_128k-purep",

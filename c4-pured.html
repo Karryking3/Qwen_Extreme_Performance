@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Qwen4-35B-A3B (W4A4C4 · MXFP4) · 16K 纯D性能优化专题</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <meta name="theme-color" content="#167567">
+  <meta name="description" content="Ascend950DT 上 Qwen4-35B-A3B (W4A4C4 · MXFP4, MTP=2, RecoverSSM) 16K 纯 D 优化完整演进（D0 19.8 ms/tok → Champion #18 12.5 ms/tok @71.77%，T_step 48.31 → 30.439 ms/step，纯核加速 -37.0%）。">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">QWEN4-35B-A3B · W4A4C4 (MXFP4) · ASCEND950DT · 16K PURE-D OPTIMIZATION (MTP=2 + RECOVERSSM)</div>
+    <h1>16K 纯 D 极限压榨：<span>48.31 → 30.44 ms/step（-37.0%）。</span></h1>
+    <p class="lead">记录 Ascend950DT（1P1D，<code>C=112</code>，<code>16,384→1,024</code>，<code>MTP=2</code>，<code>--use-replayssm</code>）上 <strong>Qwen4-35B-A3B（W4A4C4 · MXFP4）</strong> 从基线 <code>D0</code>（<code>19.8 ms/tok</code>，<code>T_step = 48.31 ms/step</code>）出发，历经 18 个 Champion 里程碑，在<strong>固定 <code>71.77%</code> MTP 采信率标尺</strong>下将稳态 TPOT 压至 <strong><code>12.5 ms/tok</code>（P99 <code>12.7 ms</code>，<code>T_step = 30.439 ms/step</code>）</strong> 的全链路优化。全程严守<strong>真实采样 5/5 算术逐字节一致</strong>、<strong>448/448 零失败</strong>与<strong>真实采样 MTP 接受率零退化（<code>85.60%</code>）</strong>门禁。</p>
+    <nav class="top-nav">
+      <a href="./index.html">← 团队总览门户</a>
+      <a href="./c4.html">C4 128K 纯P 专题</a>
+      <a href="./c8.html">C8 128K 纯P 专题</a>
+      <a href="./pages/union-gbsa.html">Union GBSA 专题</a>
+      <a href="https://github.com/Karryking3/Qwen_Extreme_Performance/tree/main/optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured" target="_blank" rel="noopener">16K 纯D 归档目录 ↗</a>
+      <a href="./catalog.json">JSON</a>
+    </nav>
+  </header>
+
+  <section class="kpi-grid" aria-label="16K 纯D 核心验收指标">
+    <div class="kpi-card highlight">
+      <div class="label">稳态 TPOT（固定 71.77% MTP 标尺）</div>
+      <div class="value">12.5 ms</div>
+      <div class="sub">P99 12.7 ms · D0 19.8 ms → Champion #18 12.5 ms (-36.9%)</div>
+    </div>
+    <div class="kpi-card perf">
+      <div class="label">等效单步耗时 T_step (C=112)</div>
+      <div class="value">30.439 ms</div>
+      <div class="sub">D0 48.31 ms → 30.439 ms (-17.87 ms / -37.0% 纯核加速)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="label">满批并发与稳定性（无 profiler）</div>
+      <div class="value">C=112 · 448/448</div>
+      <div class="sub">16,384→1,024 · 0 失败 · 0 捕图告警 · 1.587× 步速</div>
+    </div>
+    <div class="kpi-card">
+      <div class="label">真实采样精度与 MTP 接受率</div>
+      <div class="value">5/5 · 85.60%</div>
+      <div class="sub">5 题算术逐字节一致 · 真实采样接受率 85.598% (+0.92pp)</div>
+    </div>
+  </section>
+
+  <section class="chart-panel" aria-label="16K 纯D T_step 演进曲线">
+    <h2>16K 纯 D 等效单步耗时 <code>T_step</code> 演进（ms/step，越低越好）</h2>
+    <p class="note">全部为无 <code>--profiler-config</code> 正式 1P1D 稳态实测（<code>16,384→1,024, C=112, 448 reqs</code>）。自 Champion #11 起启用 <code>VLLM_ASCEND_FIXED_MTP_ACCEPT_RATE=0.7177</code> 消除采信率抖动（<code>T_step = TPOT × 2.4354</code>）。虚线为 <code>10.0 ms/tok @71.77% = 24.35 ms/step</code> 冲刺目标线。</p>
+    <svg viewBox="0 0 880 275" role="img" aria-label="T_step 从 D0 48.31 ms 降至 Champion #18 30.44 ms/step">
+      <g stroke="currentColor" stroke-opacity="0.13" stroke-width="1">
+        <line x1="65" y1="220" x2="850" y2="220"/>
+        <line x1="65" y1="175" x2="850" y2="175"/>
+        <line x1="65" y1="130" x2="850" y2="130"/>
+        <line x1="65" y1="85"  x2="850" y2="85"/>
+        <line x1="65" y1="40"  x2="850" y2="40"/>
+      </g>
+      <g fill="currentColor" fill-opacity="0.55" font-size="11" font-family="ui-monospace,Consolas,monospace" text-anchor="end">
+        <text x="58" y="224">20 ms</text>
+        <text x="58" y="179">27.5</text>
+        <text x="58" y="134">35.0</text>
+        <text x="58" y="89">42.5</text>
+        <text x="58" y="44">50.0</text>
+      </g>
+      <line x1="65" y1="193.9" x2="850" y2="193.9" stroke="#8050a1" stroke-width="1.6" stroke-dasharray="6 5"/>
+      <text x="846" y="187" fill="#8050a1" font-size="11" font-family="ui-monospace,Consolas,monospace" text-anchor="end">10.0 ms/tok Target · 24.35 ms/step</text>
+      <g>
+        <!-- y = 220 - (val - 20) * 6 -->
+        <rect x="82"  y="50.1"  width="58" height="169.9" rx="4" fill="#6b7280" fill-opacity="0.60"/>
+        <rect x="174" y="99.3"  width="58" height="120.7" rx="4" fill="#1b5c98" fill-opacity="0.75"/>
+        <rect x="266" y="116.9" width="58" height="103.1" rx="4" fill="#1b5c98" fill-opacity="0.90"/>
+        <rect x="358" y="129.6" width="58" height="90.4"  rx="4" fill="#a45b18" fill-opacity="0.78"/>
+        <rect x="450" y="136.9" width="58" height="83.1"  rx="4" fill="#a45b18" fill-opacity="0.92"/>
+        <rect x="542" y="145.7" width="58" height="74.3"  rx="4" fill="#8050a1" fill-opacity="0.82"/>
+        <rect x="634" y="153.0" width="58" height="67.0"  rx="4" fill="#8050a1"/>
+        <rect x="726" y="157.4" width="58" height="62.6"  rx="4" fill="#167567"/>
+      </g>
+      <g fill="currentColor" font-size="10.5" font-family="ui-monospace,Consolas,monospace" text-anchor="middle" font-weight="600">
+        <text x="111" y="43">48.31</text>
+        <text x="203" y="92">40.11</text>
+        <text x="295" y="110">37.18</text>
+        <text x="387" y="122">35.07</text>
+        <text x="479" y="130">33.85</text>
+        <text x="571" y="139">32.39</text>
+        <text x="663" y="146">31.17</text>
+        <text x="755" y="150">30.44</text>
+      </g>
+      <g fill="currentColor" fill-opacity="0.72" font-size="10.5" font-family="ui-monospace,Consolas,monospace" text-anchor="middle">
+        <text x="111" y="238">D0</text>
+        <text x="203" y="238">Ch#6</text>
+        <text x="295" y="238">Ch#9</text>
+        <text x="387" y="238">Ch#11</text>
+        <text x="479" y="238">Ch#13</text>
+        <text x="571" y="238">Ch#15</text>
+        <text x="663" y="238">Ch#16</text>
+        <text x="755" y="238">Ch#18</text>
+      </g>
+      <g fill="currentColor" fill-opacity="0.50" font-size="9.5" text-anchor="middle">
+        <text x="111" y="253">19.8 ms</text>
+        <text x="203" y="253">W1+W2</text>
+        <text x="295" y="253">RtA+GDN</text>
+        <text x="387" y="253">14.4@71.77</text>
+        <text x="479" y="253">TGR v5a.1</text>
+        <text x="571" y="253">QSA FE</text>
+        <text x="663" y="253">A10×5</text>
+        <text x="755" y="253">12.5@71.77</text>
+      </g>
+    </svg>
+  </section>
+
+  <section class="section">
+    <h2>核心优化武器库（Champion #1 → #18）</h2>
+    <div class="grid">
+      <article class="card">
+        <h3>1. Route A · Block4-Contiguous MXFP4 双 Direct-ELF</h3>
+        <p>P+D 联动 <code>Block4-Contiguous</code> 布局（P 端开启 prefix cache 双向 <code>HND↔Block4</code> 翻转，Mooncake 零改动），D 端交错 <code>69,632 B</code> slab + <code>aclrtMalloc</code> ACLGraph 安全常量 + <code>PIPE_V</code> 硬件排序去重（Stage 2 <code>208 → 100.8 µs/层</code>）。</p>
+      </article>
+      <article class="card">
+        <h3>2. GDN RecoverSSM Lazy Verify MIX Direct-ELF (v3.1)</h3>
+        <p>纯 AscendC <code>simd_inst</code> MIX Direct-ELF 适配非连续 4,342 页池，AIV 延后半拍吃 L2 热 <code>S</code> + <code>T.dual_copy</code> L0C→UB 直通，速度提升 <strong>2.35×+</strong>（当前已达 91% HBM 物理带宽墙；v5 原位 FP8 状态 Direct-ELF 正在 Gate 1 推进）。</p>
+      </article>
+      <article class="card">
+        <h3>3. TGR v4 → v5a.1 → v5a.2 → v6 单核融合流水</h3>
+        <p>单核融合 <code>TextGatedResidual M=336</code>，叠加 <code>7×4</code> 全核几何 + 预转 <code>FRACTAL_NZ</code> 线性搬运 + 硬件 <code>simd_inst::vdiv</code> + 4-Channel <code>V0 ∥ C0</code> 流水，单次从 <code>60.61 → 40.42 µs</code>，累计净砍 <strong>-1.46+ ms/step</strong>。</p>
+      </article>
+      <article class="card">
+        <h3>4. 12 层 QSA 前端四合一 56-AIV Direct-ELF (Ch#15)</h3>
+        <p>将 <code>_qsa_rmsnorm_mrope + _store_mxfp4_kv_block4 + _compress_qsa_groups</code> 融为单核纯 56-AIV Direct-ELF（<code>20.34 µs/层</code>，<code>ACTIVE M=336 flags=7</code>），联合 <code>Draft LMHead NZ</code> 单轮狂砍 <strong>-1.221 ms/step</strong>。</p>
+      </article>
+      <article class="card">
+        <h3>5. Astra A10 五项调度与算子组合 (Ch#16)</h3>
+        <p>放开 <code>QLIV2 max_query_len=3</code>（<code>QLIV2</code> 从 <code>1.555 → 0.919 ms/step</code>）+ <code>SharedExpert</code> 双流重叠 + <code>QSA</code> 连续分平面 + <code>GDN</code> 条件 <code>empty_like</code>（清零 30× <code>ZerosLike</code>）+ <code>PLE</code> 2048 向量化，单轮再砍 <strong>-1.214 ms/step</strong>。</p>
+      </article>
+      <article class="card">
+        <h3>6. MTP Draft 专用 lm_head MXFP8 (Ch#18)</h3>
+        <p>遵循 <strong>p_target 无损剪枝律</strong>：不动主模型 Target <code>lm_head</code>，仅对 MTP Draft <code>lm_head</code> 启用 MXFP8 <code>QuantBatchMatmulV3</code>（112 行 <code>425.81 → 212.20 µs</code>），真实采样 MTP 接受率反升 <code>+0.92 pp</code>（<code>85.60%</code>），单轮再省 <strong>-0.731 ms/step</strong>。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>16-Step 稳态 Top-10 算子演进（Champion #15 vs #18）</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>排名 (#18)</th>
+            <th>算子名称</th>
+            <th style="text-align:right">Champion #15 (ms/step)</th>
+            <th style="text-align:right">Champion #18 (ms/step)</th>
+            <th style="text-align:right">变化</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>1</td><td><code>gdn_n1_verify_norm_kernel_kernel</code></td><td style="text-align:right">3.828</td><td style="text-align:right"><strong>3.803</strong></td><td style="text-align:right">-0.025</td></tr>
+          <tr><td>2</td><td><code>tgr_m336_v5_nz_kernel_kernel</code> (v6 ELF)</td><td style="text-align:right">3.739</td><td style="text-align:right"><strong>3.464</strong></td><td style="text-align:right">-0.275</td></tr>
+          <tr><td>3</td><td><code>MatMulV3</code></td><td style="text-align:right">4.203</td><td style="text-align:right"><strong>3.421</strong></td><td style="text-align:right"><strong>-0.782</strong></td></tr>
+          <tr><td>4</td><td><code>GroupedMatmulSwigluQuantV2</code></td><td style="text-align:right">3.301</td><td style="text-align:right">3.324</td><td style="text-align:right">+0.023</td></tr>
+          <tr><td>5</td><td><code>kern_c4_decode_block4_kernel</code></td><td style="text-align:right">3.350</td><td style="text-align:right">3.303</td><td style="text-align:right">-0.047</td></tr>
+          <tr><td>6</td><td><code>QuantBatchMatmulV3</code></td><td style="text-align:right">2.055</td><td style="text-align:right">2.462</td><td style="text-align:right">+0.407 (Draft MXFP8 迁入)</td></tr>
+          <tr><td>7</td><td><code>GroupedMatmul</code></td><td style="text-align:right">1.695</td><td style="text-align:right">1.676</td><td style="text-align:right">-0.019</td></tr>
+          <tr><td>8</td><td><code>_build_block4_decode_meta_sort_kernel</code></td><td style="text-align:right">1.627</td><td style="text-align:right">1.607</td><td style="text-align:right">-0.020</td></tr>
+          <tr><td>9</td><td><code>MoeInitRoutingV3</code></td><td style="text-align:right">1.252</td><td style="text-align:right">1.268</td><td style="text-align:right">+0.016</td></tr>
+          <tr><td>10</td><td><code>QuantLightningIndexerV2</code></td><td style="text-align:right">1.555</td><td style="text-align:right"><strong>0.919</strong></td><td style="text-align:right"><strong>-0.636</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>淘汰实验避坑录（实测证伪，勿重复投入）</h2>
+    <div class="grid">
+      <article class="card">
+        <h3>Stage 2 RLE / 标量 bitmap ELF / Triton v2 融合</h3>
+        <p>16K 14.8% 块密度下几何 run-length 仅 <code>1.15</code>；标量 <code>PIPE_S</code> bitmap 跑不过 <code>PIPE_V</code> 硬件排序；Triton 循环内合并 MASK+PIECES 立刻触发 UB spill（<code>218–296 µs/层</code>）。</p>
+      </article>
+      <article class="card">
+        <h3>TGR v5b 融合 DynamicMxQuant</h3>
+        <p>10 秒探针实测独立 <code>npu_dynamic_mx_quant([336, 2048])</code> 仅 <code>3.26 µs/次</code>（82 次 = <code>0.267 ms/step</code>），低于 C1 扩容对齐 32-elem block 的 <code>+20%</code> 成本，果断止损。</p>
+      </article>
+      <article class="card">
+        <h3>MTP Draft QSA TopK=512/1024 与 Draft lm_head MXFP4</h3>
+        <p>虽不损主模型目标分布，但真实采样 448 条 MTP 接受率下降 <code>0.745 ~ 1.416 pp</code>（超过 <code>&lt; 0.2 pp</code> 门禁红线），按反假通过原则直接止损。</p>
+      </article>
+    </div>
+  </section>
+</main>
+</body>
+</html>

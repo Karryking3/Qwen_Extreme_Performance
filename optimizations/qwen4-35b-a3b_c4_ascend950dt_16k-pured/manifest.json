@@ -10,7 +10,7 @@
   "kv_type": "W4A4C4 (MXFP4)",
   "hardware": "Ascend950DT (28 AIC / 56 AIV, 1650 MHz)",
   "scenario": "16K Pure-D (1P1D, C=112, MTP=2, RecoverSSM)",
-  "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md",
+  "report_page": "./c4-pured.html",
   "environment": {
     "cann_or_driver": "CANN 9.3.0.P253",
     "framework": "vLLM + vllm-ascend (RecoverSSM + mxfp_v_scale) + ops-transformer",
