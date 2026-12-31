@@ -1,0 +1,13 @@
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index ec31f9c..b8ced0e 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -1053,6 +1053,8 @@ class AscendConfig:
+         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+ 
+         vc = vllm_config
++        if os.getenv("A10_SHARED") == "1":
++            self.multistream_overlap_shared_expert = True
+         validate_expert_offload_config(self.expert_offload_config, vc, self)
+         shared_config = self.shared_engram
+         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

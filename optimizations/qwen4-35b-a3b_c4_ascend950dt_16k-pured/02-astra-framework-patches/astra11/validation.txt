@@ -1,0 +1,3 @@
+remote hashes 3/3; patch, syntax, source match and reverse PASS
+295680 physical offsets incl. replay table mutation PASS
+static fork/join ordering and KV owner truth table PASS; NPU untested

@@ -1,0 +1,27 @@
+steps 42 calls/step 1870.0
+1.0 ('MatMulV3', '112,2048;1,2048', 'DT_BF16;DT_BF16')
+2.0 ('MatMulV3', '112,2048;248320,2048', 'DT_BF16;DT_BF16')
+1.0 ('MatMulV3', '112,2048;256,2048', 'DT_BF16;DT_BF16')
+41.0 ('MatMulV3', '336,2048;1,2048', 'DT_BF16;DT_BF16')
+1.0 ('MatMulV3', '336,2048;248320,2048', 'DT_BF16;DT_BF16')
+41.0 ('MatMulV3', '336,2048;256,2048', 'DT_BF16;DT_BF16')
+20.0 ('MatMulV3', '5376,256;256,256', 'FLOAT;FLOAT')
+20.0 ('MatMulV3', '672,256;256,256', 'FLOAT;FLOAT')
+_qkv_cast 0.0
+Cast 186.0
+TensorMove 23.0
+SearchSorted 2.0
+_token_request_mapping_kernel 4.0
+_build_qsa_metadata_kernel 0.0
+_prepare_qsa_lengths_kernel 2.0
+59 matched intervals 42 of 42 median calls/busy_us/elapsed_us/gap_us 137.0 296.246 303.201 7.0325
+511 matched intervals 42 of 42 median calls/busy_us/elapsed_us/gap_us 137.0 281.5425 288.063 6.522
+largest gaps with no recorded op across all streams, count median_us sum_us/step
+('GatherV2', 'Fill', '267') 42 3.6145 33.777
+('Slice', 'Sub', '59') 84 1.8455 25.850
+('BroadcastTo', 'Sub', '59') 126 1.657 22.637
+('Slice', '_token_request_mapping_kernel', '59') 42 4.168 22.065
+('Index', 'Sub', '59') 42 2.973 19.884
+('QuantLightningIndexerV2Metadata', 'Cast', '59') 42 0.692 11.828
+('Fill', 'SelectV2', '59') 462 0.022 9.990
+('_prepare_qsa_lengths_kernel', 'QuantLightningIndexerV2Metadata', '59') 42 0.022 9.158

@@ -1,0 +1,63 @@
+diff --git a/vllm_ascend/models/qwen4_exp/input_adapter.py b/vllm_ascend/models/qwen4_exp/input_adapter.py
+index 368c29d..893052d 100644
+--- a/vllm_ascend/models/qwen4_exp/input_adapter.py
++++ b/vllm_ascend/models/qwen4_exp/input_adapter.py
+@@ -291,15 +291,25 @@ class Qwen4ExpPreparedInputAdapter:
+             # Dummy DP steps and batches with any decode span keep 32 states.
+             if not getattr(main, "qsa_packed_prefill", False) or plan is None or plan.decode_spans:
+                 return None
+-        elif not getattr(main, "qsa_qli_decode", False) or plan is not None or main.max_query_len not in (1, 4):
++        elif not getattr(main, "qsa_qli_decode", False) or plan is not None or (
++            main.max_query_len not in (1, 4)
++            and not (os.getenv("A10_QLI") == "1" and main.max_query_len == 3)
++        ):
+             return None
+         cache = indexer.compressed_key_cache
+         table = compressed.block_table
+-        pages_per_manager = _QLI_READ64_MANAGER_TOKENS // GBSA_PAGE_SIZE
++        manager = _QLI_READ64_MANAGER_TOKENS
++        decode3 = (os.getenv("A10_QLI") == "1" and not getattr(indexer, "qli_read64_prefill", False)
++                   and main.max_query_len == 3)
++        if decode3:
++            manager = cache.cache_config.block_size
++            if not isinstance(manager, int) or manager <= 0 or manager % (2 * GBSA_PAGE_SIZE):
++                return None
++        pages_per_manager = manager // GBSA_PAGE_SIZE
+         if (
+             indexer.index_n_heads != 4
+             or indexer.compress_ratio != GBSA_COMPRESS_RATIO
+-            or cache.cache_config.block_size != _QLI_READ64_MANAGER_TOKENS
++            or cache.cache_config.block_size != manager
+             or table.ndim != 2
+             or not all(table.shape)
+             or table.shape[1] % pages_per_manager
+@@ -310,7 +320,7 @@ class Qwen4ExpPreparedInputAdapter:
+         ):
+             return None
+ 
+-        # AttnGroup maps each manager ID b to b * 14 + [0..13]. Pairing
++        # AttnGroup maps each manager ID b to b * N + [0..N-1] for even N. Pairing
+         # adjacent pages therefore never crosses an allocation boundary.
+         # Capture and replay both take this stable view before layer forward.
+         signature = ("qli_read64", *_tensor_storage_signature(table))
+diff --git a/vllm_ascend/models/qwen4_exp/lightning_indexer.py b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
+index 14b541d..b51edaa 100644
+--- a/vllm_ascend/models/qwen4_exp/lightning_indexer.py
++++ b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
+@@ -462,11 +462,16 @@ def qsa_select_paged_tokens_lightning_v2(
+     requests = attn_metadata.seq_lens.shape[0]
+     lengths = attn_metadata.seq_lens[:requests]
+     block_table = attn_metadata.block_table
++    import os
+     if read_block_table is not None and can_pair_mxfp4_indexer_pages(compressed_key_cache):
++        if os.getenv("A10_QLI") == "1" and read_block_table.shape != (block_table.shape[0], block_table.shape[1] // 2):
++            raise ValueError("QLI paired table shape mismatch")
+         keys, scales = compressed_key_cache
+         states = 2 * _QLI_SMALL_PAGE_STATES
+         compressed_key_cache = (keys.view(-1, states, *keys.shape[2:]), scales.view(-1, states, *scales.shape[2:]))
+         block_table = read_block_table
++        if os.getenv("A10_QLI") == "1":
++            logger.info_once("A10_QLI paired rows=%d heads=%d", rows, query.shape[1])
+         logger.info_once("QSA C4 QLI uses 64 compressed entries per read page (mode 5).")
+     (
+         q_in,

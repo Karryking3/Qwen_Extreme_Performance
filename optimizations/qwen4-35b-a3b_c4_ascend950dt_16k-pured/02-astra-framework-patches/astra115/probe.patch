@@ -1,0 +1,55 @@
+diff --git a/vllm_ascend/ops/tilelang/gdn_recoverssm/n1_gdn_runtime.py b/vllm_ascend/ops/tilelang/gdn_recoverssm/n1_gdn_runtime.py
+index d811cb9..cdc43e3 100644
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm/n1_gdn_runtime.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm/n1_gdn_runtime.py
+@@ -7,6 +7,35 @@ from pathlib import Path
+ from typing import Any
+ 
+ import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _nearest_even(x):
++    lo = tl.floor(x)
++    d = x - lo
++    return lo + ((d > 0.5) | ((d == 0.5) & ((lo.to(tl.int32) & 1) != 0))).to(tl.float32)
++
++
++@triton.jit
++def _fake_s(S, ids, off, stride, pages, MX: tl.constexpr):
++    r, tile = tl.program_id(0), tl.program_id(1)
++    page = tl.load(ids + r).to(tl.int64)
++    if (page > 0) & (page < pages) & (tl.load(off + r + 1) > tl.load(off + r)):
++        ptr = S + page * stride + tile * 4096 + tl.arange(0, 4096)
++        x = tl.load(ptr).to(tl.float32)
++        mag = tl.maximum(tl.abs(x), 1.0e-30)
++        if MX:
++            peak = tl.max(mag.reshape((128, 32)), 1)
++            scale = tl.exp2(tl.ceil(tl.log2(peak / 448.0)))
++            y = x.reshape((128, 32)) / scale[:, None]
++            step = tl.exp2(tl.maximum(tl.floor(tl.log2(tl.maximum(tl.abs(y), 1.0e-30))) - 3, -9.0))
++            z = tl.maximum(-448.0, tl.minimum(448.0, _nearest_even(y / step) * step))
++        else:
++            scale = tl.max(mag.reshape((32, 128)), 1) / 127.0
++            z = _nearest_even(x.reshape((32, 128)) / scale[:, None])
++        tl.store(ptr, (z * scale[:, None]).reshape((4096,)))
++
+ 
+ HEAD_DIM = 128
+ PROBE_ROWS = 16
+@@ -327,6 +356,14 @@ def try_run_gdn_n1_elf(
+         "Params": params_ptr,
+     }
+     launcher.launch(arg_map, torch.npu.current_stream().npu_stream)
++    probe = os.getenv("A11_GDN_S_FAKE", "0")
++    if probe != "0":
++        if probe not in ("int8", "mxfp8") or checkpoint_state.shape[1:] != (32, 128, 128):
++            raise ValueError("Expected int8/mxfp8 probe and S[pages,32,128,128]")
++        _fake_s[(rows, 128)](checkpoint_state, ids_i32, off_i32, checkpoint_state.stride(0),
++                             pages, probe == "mxfp8", num_warps=1)
++        if (rows, pages) not in _LOGGED_HIT:
++            print("A11_GDN_S_FAKE", probe, rows, flush=True)
+     hit_key = (rows, pages)
+     if hit_key not in _LOGGED_HIT:
+         _LOGGED_HIT.add(hit_key)

@@ -1,0 +1,21 @@
+Qwen4-35B-A3B_20261229_1798539734552.tar.gz e9017dc000da152d2ebbed3411088fa48d4043c378d456265905b6008d78ade4
+calls/step 1741.0
+112,2048;1,2048 ND;ND 1.0 3.705 us/step
+112,2048;2048,2048 ND;ND 1.0 10.421 us/step
+112,2048;248320,2048 ND;ND 2.0 870.715 us/step
+112,2048;256,2048 ND;ND 1.0 6.0 us/step
+336,2048;1,2048 ND;ND 41.0 165.367 us/step
+336,2048;10240,2048 ND;ND 1.0 46.588 us/step
+336,2048;2048,2048 ND;ND 1.0 15.182 us/step
+336,2048;248320,2048 ND;ND 1.0 959.697 us/step
+336,2048;256,2048 ND;ND 41.0 286.428 us/step
+336,2048;64,2048 ND;ND 30.0 172.082 us/step
+336,4096;2048,4096 ND;ND 30.0 733.733 us/step
+AxpyV2 4.0 34.773 us/step
+Cast 126.0 274.292 us/step
+Range 11.0 20.717 us/step
+SearchSorted 2.0 81.0 us/step
+TensorMove 11.0 85.531 us/step
+_get_num_sampled_and_rejected_kernel 1.0 7.938 us/step
+_prepare_qsa_lengths_kernel 2.0 5.273 us/step
+_token_request_mapping_kernel 4.0 20.613 us/step

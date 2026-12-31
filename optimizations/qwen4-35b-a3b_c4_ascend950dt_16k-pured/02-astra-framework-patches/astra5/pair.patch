@@ -1,0 +1,123 @@
+diff --git a/vllm_ascend/d5_pair.py b/vllm_ascend/d5_pair.py
+new file mode 100644
+index 0000000..d243562
+--- /dev/null
++++ b/vllm_ascend/d5_pair.py
+@@ -0,0 +1,60 @@
++"""Scope the second projection to one synchronous MoE invocation."""
++from contextlib import contextmanager
++from contextvars import ContextVar
++
++import torch
++import torch.nn.functional as F
++
++_current = ContextVar("d5_pair", default=None)
++
++
++@contextmanager
++def pair_scope():
++    token = _current.set({})
++    try:
++        yield
++    finally:
++        _current.reset(token)
++
++
++@torch.no_grad()
++def install(model):
++    count = 0
++    for block in list(model.modules()):
++        router = getattr(block, "gate", None)
++        shared = getattr(block, "shared_expert_gate", None)
++        if router is None or shared is None or hasattr(router, "_d5_joint"):
++            continue
++        if (getattr(router, "bias", None) is not None or getattr(shared, "bias", None) is not None
++                or not hasattr(router, "weight") or not hasattr(shared, "weight")
++                or hasattr(router, "weight_fp32") or router.weight.shape != (256, 2048)
++                or shared.weight.shape != (1, 2048)
++                or router.weight.dtype != torch.bfloat16 or shared.weight.dtype != torch.bfloat16):
++            continue
++        router.register_buffer("_d5_joint", pack(router.weight, shared.weight), persistent=False)
++        router._d5_shared_id = id(shared)
++        count += 1
++    print("D5_PAIR installed", count, flush=True)
++
++
++def pack(router, shared):
++    # Align output channels to a full 16-wide tile.
++    return F.pad(torch.cat((router, shared)), (0, 0, 0, 15))
++
++
++def project(x, weight):
++    y = F.linear(x, weight)
++    return y[:, :256].contiguous(), y[:, 256:257]
++
++
++def router_project(gate, x):
++    result, scalar = project(x, gate._d5_joint)
++    _current.get()[gate._d5_shared_id] = (x, scalar)
++    return result
++
++
++def shared_project(gate, x):
++    pair = (_current.get() or {}).get(id(gate))
++    if pair is not None and pair[0] is x:
++        return pair[1]
++    return gate(x)[0]
+diff --git a/vllm_ascend/ops/fused_moe/fused_moe.py b/vllm_ascend/ops/fused_moe/fused_moe.py
+index 53a70a7..29d4c93 100644
+--- a/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -737,6 +737,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+         # path and its dtype semantics.
+         if hasattr(gate, "weight_fp32"):
+             return F.linear(router_input, gate.weight_fp32)
++        if (hasattr(gate, "_d5_joint") and router_input.shape == (336, 2048)
++                and router_input.dtype == torch.bfloat16
++                and not getattr(self.ascend_shared_experts, "multistream_overlap", False)):
++            from vllm_ascend.d5_pair import router_project
++            return router_project(gate, router_input)
+         gate_out = gate(router_input)
+         return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+ 
+@@ -843,7 +848,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+         # router reads the value inside the op, so the first call after a
+         # state change would still route with the previous step's factor.
+         self._sync_router_routed_scaling_factor(self._megamoe_shared_expert_fused)
+-        with self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap):
++        from contextlib import nullcontext
++        from vllm_ascend.d5_pair import pair_scope
++        scope = pair_scope() if hasattr(self.gate, "_d5_joint") and not multistream_overlap else nullcontext()
++        with scope, self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap):
+             latent_width = None
+             if shared_experts_input is None and self._use_latent_moe_overlap():
+                 projection = self.routed_input_transform
+diff --git a/vllm_ascend/ops/fused_moe/shared_experts.py b/vllm_ascend/ops/fused_moe/shared_experts.py
+index 6fb20f2..64b7043 100644
+--- a/vllm_ascend/ops/fused_moe/shared_experts.py
++++ b/vllm_ascend/ops/fused_moe/shared_experts.py
+@@ -856,7 +856,8 @@ class AscendSharedExperts:
+     ) -> torch.Tensor:
+         # Qwen3-Next specific gating mechanism
+         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
+-            gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
++            from vllm_ascend.d5_pair import shared_project
++            gate_out = shared_project(self.layer.expert_gate, hidden_states)
+             if routed_output is not None:
+                 # Lazy loading avoids initializing Triton for models without
+                 # gated shared experts. The runner has checked reductions.
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index fd12052..39da49a 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -395,6 +395,10 @@ class NPUModelRunner(GPUModelRunner):
+                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
+ 
+         expert_offload.initialize(self)
++        import os as d5_pair_os
++        if d5_pair_os.getenv("D5_PAIR") == "1":
++            from vllm_ascend.d5_pair import install as install_pair
++            install_pair(self.model)
+ 
+         # In cudagraph modes the dumper must be started before graph capture so
+         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts

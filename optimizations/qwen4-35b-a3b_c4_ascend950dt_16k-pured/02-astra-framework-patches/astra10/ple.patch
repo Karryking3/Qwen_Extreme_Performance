@@ -1,0 +1,23 @@
+diff --git a/vllm_ascend/ops/triton_ple.py b/vllm_ascend/ops/triton_ple.py
+index 2384c41..a78283c 100644
+--- a/vllm_ascend/ops/triton_ple.py
++++ b/vllm_ascend/ops/triton_ple.py
+@@ -3,6 +3,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+ """Ascend-friendly Qwen PLE short convolution."""
+ 
++import os
++
+ import torch
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+@@ -521,6 +523,9 @@ def ple_conv_spec(
+         FUSE_RESIDUAL=outer_residual is not None,
+         num_warps=PLE_NUM_WARPS,
+     )
++    # One channel vector per request for the 2048-wide contiguous layout.
++    if os.getenv("A10_PLE") == "1" and C >= 2048 and C % 2048 == 0 and state_cs == 1 and inputs.is_contiguous():
++        BLOCK_C = 2048
+     _ple_conv_spec_writeback_kernel[(num_reqs, triton.cdiv(C, BLOCK_C))](
+         inputs,
+         conv_state,

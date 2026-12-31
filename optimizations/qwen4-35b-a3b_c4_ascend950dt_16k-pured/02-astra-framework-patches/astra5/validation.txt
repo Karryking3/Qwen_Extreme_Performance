@@ -1,0 +1,3 @@
+32 slot/work and 16 count cases passed (scalar emulation)
+16-step baseline reproduced
+31 combinations applied, compiled, reversed. No device validation.

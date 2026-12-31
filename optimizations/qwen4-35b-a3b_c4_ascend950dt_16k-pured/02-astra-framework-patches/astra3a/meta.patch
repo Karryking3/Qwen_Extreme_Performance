@@ -1,0 +1,18 @@
+diff --git a/vllm_ascend/models/qwen4_exp/model_state.py b/vllm_ascend/models/qwen4_exp/model_state.py
+index 335c12b..e853a85 100644
+--- a/vllm_ascend/models/qwen4_exp/model_state.py
++++ b/vllm_ascend/models/qwen4_exp/model_state.py
+@@ -146,6 +146,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
+             prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
+ 
+     def _should_use_triton_indexer(self, batch: AscendInputBatch, mode: CUDAGraphMode, for_capture: bool) -> bool:
++        import os
++        if (os.getenv("D3_META") == "1" and mode in (CUDAGraphMode.FULL, CUDAGraphMode.NONE)
++                and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
++                and self.vllm_config.parallel_config.decode_context_parallel_size == 1
++                and batch.num_tokens == batch.num_tokens_after_padding
++                and batch.num_tokens in (112, 336) and not batch.is_dummy):
++            return True
+         if not self._use_triton_indexer_metadata:
+             return False
+         # Idle DP ranks prepare metadata as dummy captures. The Indexer

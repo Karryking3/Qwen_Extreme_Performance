@@ -1,0 +1,7 @@
+A10_DRAFT_MXFP8 private MTP processor installed
+base_pct 71.77 candidate_pct 71.77 drop_pp 0.0
+base_pct 71.77 candidate_pct 71.58 drop_pp 0.19
+base_pct 71.77 candidate_pct 71.57 drop_pp 0.2
+base_pct 71.77 candidate_pct 71.56 drop_pp 0.21
+PASS patch apply/reverse, syntax, mock shared rejection + private processor dispatch. NPU untested.
+PASS strict 0.2 pp boundary

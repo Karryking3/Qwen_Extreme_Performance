@@ -1,0 +1,34 @@
+diff --git a/vllm_ascend/models/qwen4_exp/oscar.py b/vllm_ascend/models/qwen4_exp/oscar.py
+index 5257d80..5d7c225 100644
+--- a/vllm_ascend/models/qwen4_exp/oscar.py
++++ b/vllm_ascend/models/qwen4_exp/oscar.py
+@@ -38,6 +38,10 @@ def validate_oscar_rotations(layer: nn.Module) -> None:
+     if invalid:
+         raise ValueError(f"Missing or non-finite QSA OSCAR matrices: {', '.join(invalid)}")
+ 
++    if os.getenv("D3_OSCAR") == "1":
++        for name in _NAMES:
++            layer.register_buffer("_d3_" + name, getattr(layer, name).detach().bfloat16(), persistent=False)
++
+ 
+ def _rotate(x: torch.Tensor, exported: torch.Tensor) -> torch.Tensor:
+     # ModelSlim serializes linear weights: R.T for a forward rotation, R
+@@ -71,6 +75,9 @@ def rotate_oscar_qkv(
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     if getattr(layer, "q_rot", None) is None:
+         return query, key, value
++    if hasattr(layer, "_d3_q_rot") and query.dtype == key.dtype == value.dtype == torch.bfloat16:
++        return (F.linear(query, layer._d3_q_rot), F.linear(key, layer._d3_k_rot),
++                F.linear(value, layer._d3_v_rot))
+     n = query.shape[0]
+     if (os.getenv("P03_CAST") == "1" and n in (112, 128, 336, 384)
+             and query.shape == (n, 16, 256) and key.shape == value.shape == (n, 2, 256)
+@@ -86,4 +93,7 @@ def restore_oscar_output_(layer: nn.Module, output: torch.Tensor) -> None:
+     """Restore the head channels in the caller's buffer before its sigmoid gate."""
+     if getattr(layer, "o_rot", None) is not None:
+         # Cast as part of the write to the caller's buffer.
+-        output.copy_(F.linear(output.float(), layer.o_rot))
++        if hasattr(layer, "_d3_o_rot") and output.dtype == torch.bfloat16:
++            output.copy_(F.linear(output, layer._d3_o_rot))
++        else:
++            output.copy_(F.linear(output.float(), layer.o_rot))

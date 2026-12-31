@@ -1,0 +1,53 @@
+diff --git a/vllm_ascend/d8_nz.py b/vllm_ascend/d8_nz.py
+index 86eed9b..09de198 100644
+--- a/vllm_ascend/d8_nz.py
++++ b/vllm_ascend/d8_nz.py
+@@ -57,7 +57,7 @@ def install(runner, mode):
+                 continue
+             print("D5_NZ", i, name, tuple(p.shape), flush=True)
+ 
+-    if os.getenv("A10_DRAFT_LMHEAD_MXFP8") == "1":
++    if os.getenv("A10_DRAFT_LMHEAD_MXFP8") == "1" or os.getenv("A11_DRAFT_LMHEAD_MXFP4") == "1":
+         _install_draft(roots[0], roots[1])
+ 
+ 
+@@ -75,22 +75,32 @@ def _install_draft(target, draft):
+             or getattr(head, "projection_hook", None) is not _project
+             or not any(m is head for m in target.modules()) or head.tp_size != 1):
+         raise RuntimeError("Expected #17 shared D5_NZ head and private MTP processor")
+-    weight, scale = _mx(head.weight.detach())
+-    nz = torch_npu.npu_format_cast(weight.t().contiguous(), 29, customize_dtype=torch.float8_e4m3fn)
+-    proc.register_buffer("_a10_w", nz, persistent=False)
+-    proc.register_buffer("_a10_s", scale.view(248320, 32, 2).transpose(0, 1).contiguous(), persistent=False)
++    fp4 = os.getenv("A11_DRAFT_LMHEAD_MXFP4") == "1"
++    quant = _mx
++    kwargs = {}
++    if fp4:
++        fmt = torch_npu.float4_e2m1fn_x2
++        kwargs = dict(x1_dtype=fmt, x2_dtype=fmt)
++        def quant(x):
++            return torch_npu.npu_dynamic_mx_quant(x, dst_type=fmt, round_mode="round")
++    weight, scale = quant(head.weight.detach())
++    # Packed FP4 uses the ND transpose stride for logical K, as in W4A4.
++    w = weight.t() if fp4 else torch_npu.npu_format_cast(weight.t().contiguous(), 29, customize_dtype=torch.float8_e4m3fn)
++    s_t = scale.view(248320, 32, 2).transpose(0, 1)
++    proc.register_buffer("_a10_w", w, persistent=False)
++    proc.register_buffer("_a10_s", s_t if fp4 else s_t.contiguous(), persistent=False)
+ 
+     def project(layer, x, dtype):
+         if layer is not head:
+             raise RuntimeError("Unexpected MTP head")
+         if x.dtype != torch.bfloat16 or dtype not in (None, torch.bfloat16) or x.ndim != 2 or x.shape[1] != 2048:
+             return _project(layer, x, dtype)
+-        q, s = _mx(x.contiguous())
++        q, s = quant(x.contiguous())
+         return torch_npu.npu_quant_matmul(
+             q, proc._a10_w, proc._a10_s, scale_dtype=torch_npu.float8_e8m0fnu,
+             pertoken_scale=s, pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+-            output_dtype=torch.bfloat16, group_sizes=[1, 1, 32],
++            output_dtype=torch.bfloat16, group_sizes=[1, 1, 32], **kwargs,
+         )
+ 
+     proc.projection_hook = project
+-    print("A10_DRAFT_MXFP8 private MTP processor installed", flush=True)
++    print("A11_DRAFT_MXFP4" if fp4 else "A10_DRAFT_MXFP8", "private MTP processor installed", flush=True)

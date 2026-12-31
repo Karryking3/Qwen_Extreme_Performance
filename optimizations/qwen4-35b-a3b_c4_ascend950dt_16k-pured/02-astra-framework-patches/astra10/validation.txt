@@ -1,0 +1,3 @@
+31/31 apply, compile, reverse; full source match
+501 GDN padding masks PASS (CPU scalar simulation)
+80 QLI guards + physical address equivalence PASS; NPU untested

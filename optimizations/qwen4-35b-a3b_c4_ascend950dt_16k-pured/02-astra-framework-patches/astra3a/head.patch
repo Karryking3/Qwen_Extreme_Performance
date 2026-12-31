@@ -1,0 +1,69 @@
+diff --git a/vllm_ascend/d3_head.py b/vllm_ascend/d3_head.py
+new file mode 100644
+index 0000000..79b98e5
+--- /dev/null
++++ b/vllm_ascend/d3_head.py
+@@ -0,0 +1,48 @@
++"""Experimental TP1 MXFP8 projection. Preserve the original BF16 weight."""
++import torch
++import torch_npu as n
++
++
++def quant(x):
++    return n.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn, scale_alg=0)
++
++
++@torch.no_grad()
++def pack(weight):
++    rows, width = weight.shape
++    w = weight.new_empty((width, rows), dtype=torch.float8_e4m3fn)
++    s = weight.new_empty((width // 64, rows, 2), dtype=torch.uint8)
++    for first in range(0, rows, 8192):
++        q, scale = quant(weight[first:first+8192].contiguous())
++        w.view(torch.uint8)[:, first:first+q.size(0)].copy_(q.view(torch.uint8).T)
++        s[:, first:first+q.size(0)].copy_(scale.view(torch.uint8).reshape(q.size(0), -1, 2).transpose(0, 1))
++    return w, s.view(torch.float8_e8m0fnu)
++
++
++def project(x, w, s):
++    q, a = quant(x.contiguous())
++    return n.npu_quant_matmul(q, w, s, scale_dtype=n.float8_e8m0fnu, pertoken_scale=a,
++                              pertoken_scale_dtype=n.float8_e8m0fnu, output_dtype=torch.bfloat16,
++                              group_sizes=[1, 1, 32])
++
++
++def hook(head, x, dtype):
++    if (dtype not in (None, torch.bfloat16) or x.dtype != torch.bfloat16
++            or x.shape not in ((336, 2048), (112, 2048))):
++        return None
++    return project(x, head._d3_w, head._d3_s)
++
++
++def install(model):
++    from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead
++    count = 0
++    for head in model.modules():
++        if (isinstance(head, AscendParallelLMHead) and head.tp_size == 1
++                and head.weight.shape == (248320, 2048) and head.weight.dtype == torch.bfloat16
++                and getattr(head, "projection_hook", None) is None):
++            w, s = pack(head.weight.detach())
++            head.register_buffer("_d3_w", w, persistent=False)
++            head.register_buffer("_d3_s", s, persistent=False)
++            head.projection_hook = hook
++            count += 1
++    print("D3_HEAD installed", count, flush=True)
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index fd12052..390646a 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -402,6 +402,10 @@ class NPUModelRunner(GPUModelRunner):
+         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+             self._start_dump_data()
+         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
++        import os as d3_head_os
++        if d3_head_os.getenv("D3_HEAD") == "1":
++            from vllm_ascend.d3_head import install as install_head
++            install_head(self.model)
+         if HAS_TILELANG:
+             layers = [
+                 layer

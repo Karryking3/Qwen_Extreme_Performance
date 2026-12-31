@@ -1,0 +1,80 @@
+diff --git a/vllm_ascend/d8_nz.py b/vllm_ascend/d8_nz.py
+new file mode 100644
+index 0000000..b457a41
+--- /dev/null
++++ b/vllm_ascend/d8_nz.py
+@@ -0,0 +1,58 @@
++"""BF16 D-only load-time layout changes; embedding storage stays untouched."""
++import os
++import torch
++import torch_npu
++
++
++def _project(head, x, dtype):
++    if x.dtype == torch.bfloat16 and dtype in (None, torch.bfloat16) and x.shape[-1] == 2048:
++        result = torch.nn.functional.linear(x, head._d8_nz)
++        if os.getenv("D5_NZ_TRACE") == "1":
++            import traceback
++            print("D5_NZ_HIT", tuple(x.shape), "".join(traceback.format_stack(limit=16)), flush=True)
++        return result
++    return None
++
++
++def _cast(weight):
++    nz = torch_npu.npu_format_cast(weight.detach(), 29)
++    if "NZ" not in str(torch_npu.get_npu_format(nz)):
++        raise RuntimeError("D5_NZ requires internal format support")
++    if os.getenv("D5_NZ_CHECK") == "1":
++        restored = torch_npu.npu_format_cast(nz, 2).cpu().view(torch.uint8)
++        if not torch.equal(restored, weight.detach().cpu().view(torch.uint8)):
++            raise RuntimeError("D5_NZ byte mismatch")
++    return nz
++
++
++@torch.no_grad()
++def install(runner, mode):
++    if mode not in ("head", "out", "1"):
++        raise ValueError("D5_NZ expects head, out or 1")
++    copies = {}
++    roots = [runner.model, getattr(getattr(runner, "speculator", None), "model", None)]
++    for i, model in enumerate(roots):
++        if not isinstance(model, torch.nn.Module):
++            continue
++        for name, layer in list(model.named_modules(remove_duplicate=False)):
++            key = name.rsplit(".", 1)[-1]
++            if key not in ("lm_head", "out_proj"):
++                continue
++            p = getattr(layer, "weight", None)
++            if p is None or p.dtype != torch.bfloat16 or not p.is_contiguous():
++                continue
++            if key == "out_proj" and mode != "head" and p.shape == (2048, 4096):
++                if "NZ" in str(torch_npu.get_npu_format(p)):
++                    continue
++                p.data = _cast(p)
++            elif key == "lm_head" and mode != "out" and p.shape == (248320, 2048):
++                if getattr(layer, "tp_size", 1) != 1 or getattr(layer, "projection_hook", None) is not None:
++                    continue
++                identity = (p.device, p.data_ptr())
++                if identity not in copies:
++                    copies[identity] = _cast(p)
++                layer.register_buffer("_d8_nz", copies[identity], persistent=False)
++                layer.projection_hook = _project
++            else:
++                continue
++            print("D5_NZ", i, name, tuple(p.shape), flush=True)
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index fd12052..7487800 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -402,6 +402,11 @@ class NPUModelRunner(GPUModelRunner):
+         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+             self._start_dump_data()
+         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
++        import os as nz_env
++        nz_mode = nz_env.getenv("D5_NZ")
++        if nz_mode and nz_mode != "0":
++            from vllm_ascend.d8_nz import install as install_d8_nz
++            install_d8_nz(self, nz_mode)
+         if HAS_TILELANG:
+             layers = [
+                 layer

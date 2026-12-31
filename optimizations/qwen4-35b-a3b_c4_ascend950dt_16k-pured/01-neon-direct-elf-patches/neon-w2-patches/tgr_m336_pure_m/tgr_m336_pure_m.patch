@@ -1,0 +1,1307 @@
+diff --git a/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.cpp b/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.cpp
+index d42b6c0..de8553f 100644
+--- a/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.cpp
++++ b/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.cpp
+@@ -125,17 +125,17 @@ aclnnStatus CheckParams(const aclTensor* x, const aclTensor* wDown, const aclTen
+ extern "C" {
+ #endif
+ 
+-aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp,
+-                                                   const aclTensor* wGateOptional, const aclTensor* gammaOptional,
+-                                                   int64_t channels, double eps, bool needBackward,
+-                                                   const aclTensor* mixed, const aclTensor* injectOptional,
+-                                                   const aclTensor* invRmsOptional, const aclTensor* downPreActOptional,
+-                                                   const aclTensor* upPreActOptional, uint64_t* workspaceSize,
+-                                                   aclOpExecutor** executor)
++aclnnStatus aclnnTextGatedResidualV2GetWorkspaceSize(
++    const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp, const aclTensor* wGateOptional,
++    const aclTensor* gammaOptional, const aclTensor* prevBlockOutOptional, const aclTensor* prevInjectOptional,
++    int64_t channels, double eps, bool needBackward, const aclTensor* mixed, const aclTensor* injectOptional,
++    const aclTensor* invRmsOptional, const aclTensor* downPreActOptional, const aclTensor* upPreActOptional,
++    uint64_t* workspaceSize, aclOpExecutor** executor)
+ {
+     const bool useCombine = wGateOptional != nullptr;
+-    L2_DFX_PHASE_1(aclnnTextGatedResidual,
+-                   DFX_IN(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward),
++    L2_DFX_PHASE_1(aclnnTextGatedResidualV2,
++                   DFX_IN(x, wDown, wUp, wGateOptional, gammaOptional, prevBlockOutOptional, prevInjectOptional,
++                          channels, eps, needBackward),
+                    DFX_OUT(mixed, injectOptional, invRmsOptional, downPreActOptional, upPreActOptional));
+     const aclnnStatus paramStatus = CheckParams(x, wDown, wUp, mixed, wGateOptional, useCombine, channels, needBackward,
+                                                 invRmsOptional, downPreActOptional, upPreActOptional);
+@@ -210,9 +210,40 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
+         CHECK_RET(gammaCont != nullptr, ACLNN_ERR_INNER_NULLPTR);
+     }
+ 
++    const aclTensor* prevBlockOutCont = nullptr;
++    const aclTensor* prevInjectCont = nullptr;
++    if (prevBlockOutOptional != nullptr) {
++        const auto xDtype = x->GetDataType();
++        const int64_t b = x->GetViewShape().GetDim(0);
++        const int64_t s = x->GetViewShape().GetDim(1);
++        const int64_t h = x->GetViewShape().GetDim(HC_FEATURE_DIM) / channels;
++        CHECK_COND(prevBlockOutOptional->GetDataType() == xDtype &&
++                       prevBlockOutOptional->GetViewShape().GetDimNum() == HC_ACTIVATION_RANK &&
++                       prevBlockOutOptional->GetViewShape().GetDim(0) == b &&
++                       prevBlockOutOptional->GetViewShape().GetDim(1) == s &&
++                       prevBlockOutOptional->GetViewShape().GetDim(HC_FEATURE_DIM) == h,
++                   ACLNN_ERR_PARAM_INVALID, "prevBlockOut must match x dtype and shape [B,S,H].");
++        prevBlockOutCont = l0op::Contiguous(prevBlockOutOptional, executorPtr);
++        CHECK_RET(prevBlockOutCont != nullptr, ACLNN_ERR_INNER_NULLPTR);
++        if (prevInjectOptional != nullptr) {
++            CHECK_COND(prevInjectOptional->GetDataType() == xDtype &&
++                           prevInjectOptional->GetViewShape().GetDimNum() == HC_ACTIVATION_RANK &&
++                           prevInjectOptional->GetViewShape().GetDim(0) == b &&
++                           prevInjectOptional->GetViewShape().GetDim(1) == s &&
++                           prevInjectOptional->GetViewShape().GetDim(HC_FEATURE_DIM) == channels,
++                       ACLNN_ERR_PARAM_INVALID, "prevInject must match x dtype and shape [B,S,C].");
++            prevInjectCont = l0op::Contiguous(prevInjectOptional, executorPtr);
++            CHECK_RET(prevInjectCont != nullptr, ACLNN_ERR_INNER_NULLPTR);
++        }
++    }
++
+     auto outputs = l0op::TextGatedResidual(xCont, wDownCont, wUpCont, wGateCont, gammaCont, channels,
+-                                           static_cast<float>(eps), needBackward, executorPtr);
++                                           static_cast<float>(eps), needBackward, executorPtr, prevBlockOutCont,
++                                           prevInjectCont);
+     CHECK_RET(outputs[0] != nullptr, ACLNN_ERR_INNER_NULLPTR);
++    if (prevBlockOutOptional != nullptr && xCont != x) {
++        CHECK_RET(l0op::ViewCopy(xCont, const_cast<aclTensor*>(x), executorPtr) != nullptr, ACLNN_ERR_INNER_NULLPTR);
++    }
+     CHECK_RET(l0op::ViewCopy(outputs[0], mixed, executorPtr) != nullptr, ACLNN_ERR_INNER_NULLPTR);
+     if (useCombine) {
+         CHECK_RET(l0op::ViewCopy(outputs[1], injectOptional, executorPtr) != nullptr, ACLNN_ERR_INNER_NULLPTR);
+@@ -228,6 +259,19 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
+     return ACLNN_SUCCESS;
+ }
+ 
++aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp,
++                                                   const aclTensor* wGateOptional, const aclTensor* gammaOptional,
++                                                   int64_t channels, double eps, bool needBackward,
++                                                   const aclTensor* mixed, const aclTensor* injectOptional,
++                                                   const aclTensor* invRmsOptional, const aclTensor* downPreActOptional,
++                                                   const aclTensor* upPreActOptional, uint64_t* workspaceSize,
++                                                   aclOpExecutor** executor)
++{
++    return aclnnTextGatedResidualV2GetWorkspaceSize(x, wDown, wUp, wGateOptional, gammaOptional, nullptr, nullptr,
++                                                    channels, eps, needBackward, mixed, injectOptional, invRmsOptional,
++                                                    downPreActOptional, upPreActOptional, workspaceSize, executor);
++}
++
+ aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
+ {
+     L2_DFX_PHASE_2(aclnnTextGatedResidual);
+@@ -239,6 +283,18 @@ aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclO
+     return ACLNN_SUCCESS;
+ }
+ 
++aclnnStatus aclnnTextGatedResidualV2(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
++                                     aclrtStream stream)
++{
++    L2_DFX_PHASE_2(aclnnTextGatedResidualV2);
++    const auto status = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
++    if (status != ACLNN_SUCCESS) {
++        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER, "TextGatedResidualV2 launch failed, status=%d.", status);
++        return ACLNN_ERR_INNER;
++    }
++    return ACLNN_SUCCESS;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.h b/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.h
+index 2ce35e5..38fb6dd 100644
+--- a/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.h
++++ b/mhc/text_gated_residual/op_host/op_api/aclnn_text_gated_residual.h
+@@ -57,6 +57,16 @@ ACLNN_API aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(
+ ACLNN_API aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
+                                              aclrtStream stream);
+ 
++ACLNN_API aclnnStatus aclnnTextGatedResidualV2GetWorkspaceSize(
++    const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp, const aclTensor* wGateOptional,
++    const aclTensor* gammaOptional, const aclTensor* prevBlockOutOptional, const aclTensor* prevInjectOptional,
++    int64_t channels, double eps, bool needBackward, const aclTensor* mixed, const aclTensor* injectOptional,
++    const aclTensor* invRmsOptional, const aclTensor* downPreActOptional, const aclTensor* upPreActOptional,
++    uint64_t* workspaceSize, aclOpExecutor** executor);
++
++ACLNN_API aclnnStatus aclnnTextGatedResidualV2(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
++                                               aclrtStream stream);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/mhc/text_gated_residual/op_host/op_api/text_gated_residual.cpp b/mhc/text_gated_residual/op_host/op_api/text_gated_residual.cpp
+index ec1362f..75f9c78 100644
+--- a/mhc/text_gated_residual/op_host/op_api/text_gated_residual.cpp
++++ b/mhc/text_gated_residual/op_host/op_api/text_gated_residual.cpp
+@@ -22,9 +22,12 @@ OP_TYPE_REGISTER(TextGatedResidual);
+ const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, const aclTensor* wDown,
+                                                         const aclTensor* wUp, const aclTensor* wGateOptional,
+                                                         const aclTensor* gammaOptional, int64_t channels, float eps,
+-                                                        bool needBackward, aclOpExecutor* executor)
++                                                        bool needBackward, aclOpExecutor* executor,
++                                                        const aclTensor* prevBlockOutOptional,
++                                                        const aclTensor* prevInjectOptional)
+ {
+-    L0_DFX(TextGatedResidual, x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward);
++    L0_DFX(TextGatedResidual, x, wDown, wUp, wGateOptional, gammaOptional, prevBlockOutOptional, prevInjectOptional,
++           channels, eps, needBackward);
+     const auto dtype = x->GetDataType();
+     constexpr auto format = Format::FORMAT_ND;
+     auto mixed = executor->AllocTensor(dtype, format, format);
+@@ -37,15 +40,17 @@ const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, cons
+         return {nullptr, nullptr, nullptr, nullptr, nullptr};
+     }
+     auto ret =
+-        INFER_SHAPE(TextGatedResidual, OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional),
++        INFER_SHAPE(TextGatedResidual,
++                    OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional, prevBlockOutOptional, prevInjectOptional),
+                     OP_OUTPUT(mixed, inject, invRms, downPreAct, upPreAct), OP_ATTR(channels, eps, needBackward));
+     if (ret != ACLNN_SUCCESS) {
+         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "TextGatedResidual InferShape failed.");
+         return {nullptr, nullptr, nullptr, nullptr, nullptr};
+     }
+-    ret = ADD_TO_LAUNCHER_LIST_AICORE(TextGatedResidual, OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional),
+-                                      OP_OUTPUT(mixed, inject, invRms, downPreAct, upPreAct),
+-                                      OP_ATTR(channels, eps, needBackward));
++    ret = ADD_TO_LAUNCHER_LIST_AICORE(
++        TextGatedResidual,
++        OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional, prevBlockOutOptional, prevInjectOptional),
++        OP_OUTPUT(mixed, inject, invRms, downPreAct, upPreAct), OP_ATTR(channels, eps, needBackward));
+     if (ret != ACLNN_SUCCESS) {
+         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "ADD_TO_LAUNCHER_LIST_AICORE TextGatedResidual failed.");
+         return {nullptr, nullptr, nullptr, nullptr, nullptr};
+diff --git a/mhc/text_gated_residual/op_host/op_api/text_gated_residual.h b/mhc/text_gated_residual/op_host/op_api/text_gated_residual.h
+index bbb5fe0..201eead 100644
+--- a/mhc/text_gated_residual/op_host/op_api/text_gated_residual.h
++++ b/mhc/text_gated_residual/op_host/op_api/text_gated_residual.h
+@@ -17,7 +17,9 @@ namespace l0op {
+ const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, const aclTensor* wDown,
+                                                         const aclTensor* wUp, const aclTensor* wGateOptional,
+                                                         const aclTensor* gammaOptional, int64_t channels, float eps,
+-                                                        bool needBackward, aclOpExecutor* executor);
++                                                        bool needBackward, aclOpExecutor* executor,
++                                                        const aclTensor* prevBlockOutOptional = nullptr,
++                                                        const aclTensor* prevInjectOptional = nullptr);
+ } // namespace l0op
+ 
+ #endif
+diff --git a/mhc/text_gated_residual/op_host/text_gated_residual_def.cpp b/mhc/text_gated_residual/op_host/text_gated_residual_def.cpp
+index e597dd3..2313900 100644
+--- a/mhc/text_gated_residual/op_host/text_gated_residual_def.cpp
++++ b/mhc/text_gated_residual/op_host/text_gated_residual_def.cpp
+@@ -46,6 +46,18 @@ public:
+             .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+             .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
++        this->Input("prev_block_out")
++            .ParamType(OPTIONAL)
++            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
++            .AutoContiguous();
++        this->Input("prev_inject")
++            .ParamType(OPTIONAL)
++            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
++            .AutoContiguous();
+         this->Output("mixed")
+             .ParamType(REQUIRED)
+             .DataType({ge::DT_FLOAT16, ge::DT_BF16})
+diff --git a/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp b/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
+index 5808fc4..1a5ac71 100644
+--- a/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
++++ b/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
+@@ -34,7 +34,14 @@ constexpr size_t INPUT_W_DOWN = 1;
+ constexpr size_t INPUT_W_UP = 2;
+ constexpr size_t INPUT_W_GATE = 3;
+ constexpr size_t INPUT_GAMMA = 4;
++constexpr size_t INPUT_PREV_BLOCK_OUT = 5;
++constexpr size_t INPUT_PREV_INJECT = 6;
+ constexpr size_t ATTR_CHANNELS = 0;
++
++constexpr bool IsA5SmallModelShape(uint32_t d, uint32_t r, uint32_t c, uint32_t h)
++{
++    return c == 4u && ((d == 10240u && r == 320u && h == 2560u) || (d == 8192u && r == 256u && h == 2048u));
++}
+ constexpr size_t ATTR_EPS = 1;
+ constexpr size_t ATTR_NEED_BACKWARD = 2;
+ constexpr uint32_t M_TASK_LARGE = HC_MTASK_LARGE;
+@@ -235,7 +242,7 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+     const bool a2FullBModel = isDav2201 && aicNum >= 16u && D == 10240u && R == 320u && C == 4u && H == 2560u;
+     const bool a2TunedModel = a2FullBModel && dtypeId == HC_DTYPE_BF16 && hasWGate;
+     const bool a5TunedModel = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 && aicNum >= 16u &&
+-                              dtypeId == HC_DTYPE_BF16 && D == 10240u && R == 320u && C == 4u && H == 2560u;
++                              dtypeId == HC_DTYPE_BF16 && IsA5SmallModelShape(D, R, C, H);
+     uint32_t smallThresh = isDav2201 ? SMALL_M_THRESH_A2 : SMALL_M_THRESH;
+     if (a2TunedModel) {
+         smallThresh = A2_MODEL_SMALL_M_MAX + 1u;
+@@ -244,7 +251,10 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+         const uint32_t maxModelSmallM = hasWGate ? (needBackward == 0u ? 1216u : 1152u) : 1280u;
+         smallThresh = maxModelSmallM + 1u;
+     }
+-    const uint32_t smallN = (M < smallThresh) ? 1u : 0u;
++    const bool a5PureM = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 && aicNum >= 16u &&
++                         dtypeId == HC_DTYPE_BF16 && hasWGate && needBackward == 0u &&
++                         D == 8192u && R == 256u && C == 4u && H == 2048u && M >= 192u && M <= 512u;
++    const uint32_t smallN = (!a5PureM && M < smallThresh) ? 1u : 0u;
+     uint32_t mTask = smallN ? M_TASK_SMALL : M_TASK_LARGE;
+     if (smallN != 0u) {
+         if (isDav2201) {
+@@ -263,8 +273,10 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+     if (a2FullB)
+         mTask = M > 128u ? 128u : 64u;
+ 
+-    // 大路径 128 行任务不足以覆盖 AIC 时，降到 64 行提高并行度。
+-    if (smallN == 0u && (M / mTask + (M % mTask != 0u)) < aicNum) {
++    if (a5PureM) {
++        // Pure-M split across all AIC cores (M=336 -> 28 cores x 12 rows, M=384 -> 28 cores x 14 rows).
++        mTask = (M + aicNum - 1u) / aicNum;
++    } else if (smallN == 0u && (M / mTask + (M % mTask != 0u)) < aicNum) {
+         mTask = 64u;
+     }
+     // A5 large kernels keep compile-time L1M=128 for C0 slot addressing even
+@@ -340,7 +352,7 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+     const bool a1b4SmallModel =
+         fusedSmall && aicNum >= 16u && usedAic >= 16u &&
+         (M >= 1u && (M <= 512u || (!useCombine && xDesc->GetDataType() == ge::DT_BF16 && M < SMALL_M_THRESH))) &&
+-        D == 10240u && R == 320u && C == 4u && H == 2560u && needBackward == 0u;
++        IsA5SmallModelShape(D, R, C, H) && needBackward == 0u;
+     if (a1b4SmallModel) {
+         tilingKey = M > 128u ? 7u : (M > 64u ? 6u : 4u);
+     }
+@@ -366,8 +378,8 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+     if (a2FullB && needBackward != 0u) {
+         tilingKey = tilingKey == 14u ? 21u : (tilingKey == 4u ? 20u : tilingKey + 11u);
+     }
+-    if (fusedSmall && needBackward != 0u && xDesc->GetDataType() == ge::DT_BF16 && M >= 1u && M <= 128u && C == 4u &&
+-        H == 2560u && R == 320u && usedAic >= 16u) {
++    if (fusedSmall && needBackward != 0u && xDesc->GetDataType() == ge::DT_BF16 && M >= 1u && M <= 128u &&
++        IsA5SmallModelShape(D, R, C, H) && usedAic >= 16u) {
+         tilingKey = M > 64u ? 17u : (M < usedAic ? 21u : 20u);
+     }
+     if (a1b4SmallModel && M <= 64u) {
+@@ -405,8 +417,31 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+     tiling.set_nWs(nWs);
+     tiling.set_nWsGate(nWsGate);
+     tiling.set_needBackward(needBackward);
++    uint32_t prevCombineFlags = 0u;
++    const auto prevBlockShape = context->GetOptionalInputShape(INPUT_PREV_BLOCK_OUT);
++    const auto prevBlockDesc = context->GetInputDesc(INPUT_PREV_BLOCK_OUT);
++    if (prevBlockShape != nullptr) {
++        if (prevBlockDesc == nullptr || prevBlockDesc->GetDataType() != xDesc->GetDataType() ||
++            prevBlockShape->GetStorageShape().GetDimNum() != HC_ACTIVATION_RANK ||
++            prevBlockShape->GetStorageShape().GetDim(0) != B || prevBlockShape->GetStorageShape().GetDim(1) != S ||
++            prevBlockShape->GetStorageShape().GetDim(HC_FEATURE_DIM) != static_cast<int64_t>(H) || !(a1b4SmallModel || a5PureM)) {
++            return ge::GRAPH_FAILED;
++        }
++        prevCombineFlags |= 1u;
++        const auto prevInjShape = context->GetOptionalInputShape(INPUT_PREV_INJECT);
++        const auto prevInjDesc = context->GetInputDesc(INPUT_PREV_INJECT);
++        if (prevInjShape != nullptr) {
++            if (prevInjDesc == nullptr || prevInjDesc->GetDataType() != xDesc->GetDataType() ||
++                prevInjShape->GetStorageShape().GetDimNum() != HC_ACTIVATION_RANK ||
++                prevInjShape->GetStorageShape().GetDim(0) != B || prevInjShape->GetStorageShape().GetDim(1) != S ||
++                prevInjShape->GetStorageShape().GetDim(HC_FEATURE_DIM) != static_cast<int64_t>(C)) {
++                return ge::GRAPH_FAILED;
++            }
++            prevCombineFlags |= 2u;
++        }
++    }
+     tiling.set_pad0(0);
+-    tiling.set_pad1(0u);
++    tiling.set_pad1(prevCombineFlags);
+     tiling.set_pad2(0);
+     tiling.set_pad3(0u);
+ 
+diff --git a/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp b/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp
+index 101e3fa..5732aa3 100644
+--- a/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp
+@@ -38,6 +38,7 @@
+ 
+ #include "../block/block_epilogue_hc_v0.hpp"
+ #include "../block/block_epilogue_hc_v0_large_onevf.hpp"
++#include "../small_model_a1b4/a1b4_block_epilogue_hc_v0_vf.hpp"
+ #include "../block/block_epilogue_hc_v1.hpp"
+ #include "../block/block_epilogue_hc_v2.hpp"
+ #include "../../catlass_hc_forward_mul_sum_tiling_data.h"
+@@ -202,6 +203,8 @@ struct HcForwardMulSumKernel {
+         GM_ADDR ptrInvRms;
+         GM_ADDR ptrDownPreAct;
+         GM_ADDR ptrUpPreAct;
++        GM_ADDR ptrPrevBlockOut;
++        GM_ADDR ptrPrevInject;
+         GM_ADDR userWs;
+         GM_ADDR tiling;
+         // 1：registry GET_TILING_DATA 已解包；0：直调 POD GM（.asc memcpy）。
+@@ -359,8 +362,24 @@ struct HcForwardMulSumKernel {
+                     GM_ADDR injTask =
+                         params.ptrInject + static_cast<int64_t>(row) * channels * static_cast<int64_t>(sizeof(Element));
+                     if constexpr (std::is_same_v<Element, half> || std::is_same_v<Element, bfloat16_t>) {
+-                        if (channels == 4u && r == 320u && (hidden == 2048u || hidden == 2560u || hidden == 8192u) &&
+-                            d == channels * hidden) {
++                        if (channels == 4u && hidden == 2048u && d == 8192u && params.ptrInvRms == nullptr) {
++                            const uint32_t subNum = HcSubBlockNum() == 0u ? 1u : HcSubBlockNum();
++                            const uint32_t per = (actualM + subNum - 1u) / subNum;
++                            const uint32_t subBegin = GetSubBlockIdx() * per;
++                            const uint32_t subEnd = subBegin + per < actualM ? subBegin + per : actualM;
++                            if (subBegin < subEnd) {
++                                const int64_t rowOff = static_cast<int64_t>(subBegin);
++                                GM_ADDR pBlkRow = params.ptrPrevBlockOut == nullptr ? nullptr :
++                                    params.ptrPrevBlockOut + static_cast<int64_t>(row + subBegin) * hidden * sizeof(Element);
++                                GM_ADDR pInjRow = params.ptrPrevInject == nullptr ? nullptr :
++                                    params.ptrPrevInject + static_cast<int64_t>(row + subBegin) * channels * sizeof(Element);
++                                Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2048u> v0vf;
++                                v0vf(resource, xTask + rowOff * d * sizeof(Element),
++                                     xnTask + rowOff * d * sizeof(Element), params.ptrGamma,
++                                     subEnd - subBegin, eps, hasGamma, pBlkRow, pInjRow);
++                            }
++                        } else if (channels == 4u && r == 320u && (hidden == 2048u || hidden == 2560u || hidden == 8192u) &&
++                                   d == channels * hidden) {
+                             Epilogue::LargeV0OneVf::BlockV0<Element> regV0;
+                             regV0(resource, xTask, xnTask, params.ptrGamma, actualM, d, channels, hidden, eps, hasGamma,
+                                   false,
+diff --git a/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_block_epilogue_hc_v0_vf.hpp b/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_block_epilogue_hc_v0_vf.hpp
+index 96a8d22..46ea8c5 100644
+--- a/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_block_epilogue_hc_v0_vf.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_block_epilogue_hc_v0_vf.hpp
+@@ -22,20 +22,22 @@ constexpr AscendC::Reg::CastTrait V0CastUp = {AscendC::Reg::RegLayout::ZERO, Asc
+ constexpr AscendC::Reg::CastTrait V0CastDown = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
+                                                 AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+ 
+-template <class E, bool HasGamma>
++template <class E, bool HasGamma, uint32_t H = 2560u>
+ __simd_vf__ inline void HcV0NormVf(__ubuf__ E* dst, __ubuf__ E* src, __ubuf__ float* gamma, float eps)
+ {
++    static_assert(H % 64u == 0u, "V0 VF requires H divisible by 64");
++    constexpr uint16_t Iters = static_cast<uint16_t>(H / 64u);
+     namespace R = AscendC::Reg;
+     R::RegTensor<float> sum0, sum1, x0, x1, sq0, sq1, inv0, inv1, g0, g1, one, y0, y1;
+     R::RegTensor<E> native0, native1;
+     R::MaskReg mask = R::CreateMask<float>();
+ #pragma unroll 1
+     for (uint16_t pair = 0; pair < 2u; ++pair) {
+-        uint32_t base0 = static_cast<uint32_t>(pair) * 5120u, base1 = base0 + 2560u;
++        uint32_t base0 = static_cast<uint32_t>(pair) * (2u * H), base1 = base0 + H;
+         R::Duplicate(sum0, 0.0f, mask);
+         R::Duplicate(sum1, 0.0f, mask);
+ #pragma unroll 1
+-        for (uint16_t j = 0; j < 40u; ++j) {
++        for (uint16_t j = 0; j < Iters; ++j) {
+             uint32_t off = static_cast<uint32_t>(j) * 64u;
+             R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native0, src + base0 + off);
+             R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native1, src + base1 + off);
+@@ -50,8 +52,8 @@ __simd_vf__ inline void HcV0NormVf(__ubuf__ E* dst, __ubuf__ E* src, __ubuf__ fl
+         R::Reduce<R::ReduceType::SUM>(sum1, sum1, mask);
+         R::Duplicate(inv0, sum0, mask);
+         R::Duplicate(inv1, sum1, mask);
+-        R::Muls(inv0, inv0, 1.0f / 2560.0f, mask);
+-        R::Muls(inv1, inv1, 1.0f / 2560.0f, mask);
++        R::Muls(inv0, inv0, 1.0f / static_cast<float>(H), mask);
++        R::Muls(inv1, inv1, 1.0f / static_cast<float>(H), mask);
+         R::Adds(inv0, inv0, eps, mask);
+         R::Adds(inv1, inv1, eps, mask);
+         R::Sqrt(inv0, inv0, mask);
+@@ -60,7 +62,7 @@ __simd_vf__ inline void HcV0NormVf(__ubuf__ E* dst, __ubuf__ E* src, __ubuf__ fl
+         R::Div(inv0, one, inv0, mask);
+         R::Div(inv1, one, inv1, mask);
+ #pragma unroll 1
+-        for (uint16_t j = 0; j < 40u; ++j) {
++        for (uint16_t j = 0; j < Iters; ++j) {
+             uint32_t off = static_cast<uint32_t>(j) * 64u;
+             R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native0, src + base0 + off);
+             R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native1, src + base1 + off);
+@@ -82,24 +84,130 @@ __simd_vf__ inline void HcV0NormVf(__ubuf__ E* dst, __ubuf__ E* src, __ubuf__ fl
+     }
+ }
+ 
+-template <class E>
++template <class E, bool HasGamma, bool HasPrevInject, uint32_t H = 2560u>
++__simd_vf__ inline void HcV0CombineNormPairVf(__ubuf__ E* dst, __ubuf__ E* src, __ubuf__ E* blk, __ubuf__ float* gamma,
++                                              uint32_t base0, uint32_t base1, float injA, float injB, float eps)
++{
++    static_assert(H % 64u == 0u, "V0 combine VF requires H divisible by 64");
++    constexpr uint16_t Iters = static_cast<uint16_t>(H / 64u);
++    namespace R = AscendC::Reg;
++    R::RegTensor<float> sum0, sum1, x0, x1, b0, t0, t1, sq0, sq1, inv0, inv1, g0, g1, one, y0, y1, vInj0, vInj1;
++    R::RegTensor<E> native0, native1, nativeB;
++    R::MaskReg mask = R::CreateMask<float>();
++    if constexpr (HasPrevInject) {
++        R::Duplicate(vInj0, injA, mask);
++        R::Duplicate(vInj1, injB, mask);
++    }
++    R::Duplicate(sum0, 0.0f, mask);
++    R::Duplicate(sum1, 0.0f, mask);
++#pragma unroll 1
++    for (uint16_t j = 0; j < Iters; ++j) {
++        uint32_t off = static_cast<uint32_t>(j) * 64u;
++        R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native0, src + base0 + off);
++        R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native1, src + base1 + off);
++        R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(nativeB, blk + off);
++        R::Cast<float, E, V0CastUp>(x0, native0, mask);
++        R::Cast<float, E, V0CastUp>(x1, native1, mask);
++        R::Cast<float, E, V0CastUp>(b0, nativeB, mask);
++        if constexpr (HasPrevInject) {
++            R::Mul(t0, b0, vInj0, mask);
++            R::Mul(t1, b0, vInj1, mask);
++            R::Add(x0, x0, t0, mask);
++            R::Add(x1, x1, t1, mask);
++        } else {
++            R::Add(x0, x0, b0, mask);
++            R::Add(x1, x1, b0, mask);
++        }
++        R::Cast<E, float, V0CastDown>(native0, x0, mask);
++        R::Cast<E, float, V0CastDown>(native1, x1, mask);
++        R::StoreAlign<E, R::StoreDist::DIST_PACK_B32>(src + base0 + off, native0, mask);
++        R::StoreAlign<E, R::StoreDist::DIST_PACK_B32>(src + base1 + off, native1, mask);
++        R::Cast<float, E, V0CastUp>(x0, native0, mask);
++        R::Cast<float, E, V0CastUp>(x1, native1, mask);
++        R::Mul(sq0, x0, x0, mask);
++        R::Mul(sq1, x1, x1, mask);
++        R::Add(sum0, sum0, sq0, mask);
++        R::Add(sum1, sum1, sq1, mask);
++    }
++    R::Reduce<R::ReduceType::SUM>(sum0, sum0, mask);
++    R::Reduce<R::ReduceType::SUM>(sum1, sum1, mask);
++    R::Duplicate(inv0, sum0, mask);
++    R::Duplicate(inv1, sum1, mask);
++    R::Muls(inv0, inv0, 1.0f / static_cast<float>(H), mask);
++    R::Muls(inv1, inv1, 1.0f / static_cast<float>(H), mask);
++    R::Adds(inv0, inv0, eps, mask);
++    R::Adds(inv1, inv1, eps, mask);
++    R::Sqrt(inv0, inv0, mask);
++    R::Sqrt(inv1, inv1, mask);
++    R::Duplicate(one, 1.0f, mask);
++    R::Div(inv0, one, inv0, mask);
++    R::Div(inv1, one, inv1, mask);
++#pragma unroll 1
++    for (uint16_t j = 0; j < Iters; ++j) {
++        uint32_t off = static_cast<uint32_t>(j) * 64u;
++        R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native0, src + base0 + off);
++        R::LoadAlign<E, R::LoadDist::DIST_UNPACK_B16>(native1, src + base1 + off);
++        R::Cast<float, E, V0CastUp>(x0, native0, mask);
++        R::Cast<float, E, V0CastUp>(x1, native1, mask);
++        R::Mul(y0, x0, inv0, mask);
++        R::Mul(y1, x1, inv1, mask);
++        if constexpr (HasGamma) {
++            R::LoadAlign(g0, gamma + base0 + off);
++            R::LoadAlign(g1, gamma + base1 + off);
++            R::Mul(y0, y0, g0, mask);
++            R::Mul(y1, y1, g1, mask);
++        }
++        R::Cast<E, float, V0CastDown>(native0, y0, mask);
++        R::Cast<E, float, V0CastDown>(native1, y1, mask);
++        R::StoreAlign<E, R::StoreDist::DIST_PACK_B32>(dst + base0 + off, native0, mask);
++        R::StoreAlign<E, R::StoreDist::DIST_PACK_B32>(dst + base1 + off, native1, mask);
++    }
++}
++
++template <class E, bool HasGamma, bool HasPrevInject, uint32_t H = 2560u>
++__aicore__ inline void HcV0CombineNormVf(__ubuf__ E* dst, __ubuf__ E* src, __ubuf__ E* blk, __ubuf__ float* gamma,
++                                          float inj0, float inj1, float inj2, float inj3, float eps)
++{
++    HcV0CombineNormPairVf<E, HasGamma, HasPrevInject, H>(dst, src, blk, gamma, 0u, H, inj0, inj1, eps);
++    HcV0CombineNormPairVf<E, HasGamma, HasPrevInject, H>(dst, src, blk, gamma, 2u * H, 3u * H, inj2, inj3, eps);
++}
++
++template <class E, uint32_t H = 2560u>
+ struct BlockEpilogueHcV0Vf {
+     template <class Resource>
+     CATLASS_DEVICE void operator()(Resource& resource, GM_ADDR x, GM_ADDR xn, GM_ADDR gamma, uint32_t rows, float eps,
+-                                   bool hasGamma)
++                                   bool hasGamma, GM_ADDR prevBlockOut = nullptr, GM_ADDR prevInject = nullptr)
+     {
+         using namespace AscendC;
+         if (rows == 0u)
+             return;
+-        constexpr uint32_t D = 10240u, InOffset = 0u, OutOffset = 20480u, GammaOffset = 40960u, UbBytes = 81920u;
++        constexpr uint32_t D = 4u * H;
++        constexpr uint32_t InOffset = 0u;
++        constexpr uint32_t OutOffset = D * sizeof(E);
++        constexpr uint32_t GammaOffset = 2u * D * sizeof(E);
++        constexpr uint32_t BlkOffset = GammaOffset + D * sizeof(float);
++        constexpr uint32_t PinjOffset = BlkOffset + H * sizeof(E);
++        constexpr uint32_t PinjFp32Offset = PinjOffset + 32u;
++        constexpr uint32_t UbBytes = PinjFp32Offset + 32u;
+         static_assert(UbBytes <= Catlass::Arch::Ascend950::UB_SIZE, "V0 VF UB overflow");
+         auto input = resource.ubBuf.template GetBufferByByte<E>(InOffset);
+         auto output = resource.ubBuf.template GetBufferByByte<E>(OutOffset);
+         auto gammaUb = resource.ubBuf.template GetBufferByByte<float>(GammaOffset);
+-        GlobalTensor<E> gi, go;
++        auto blkUb = resource.ubBuf.template GetBufferByByte<E>(BlkOffset);
++        auto pinjUb = resource.ubBuf.template GetBufferByByte<E>(PinjOffset);
++        auto pinjF32 = resource.ubBuf.template GetBufferByByte<float>(PinjFp32Offset);
++        GlobalTensor<E> gi, go, gblk, gpinj;
+         gi.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(x));
+         go.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(xn));
+         gi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
++        const bool fuseCombine = prevBlockOut != nullptr;
++        const bool hasPrevInj = fuseCombine && prevInject != nullptr;
++        if (fuseCombine) {
++            gblk.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(prevBlockOut));
++        }
++        if (hasPrevInj) {
++            gpinj.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(prevInject));
++        }
+         if (hasGamma) {
+             GlobalTensor<float> gg;
+             gg.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gamma));
+@@ -113,18 +221,69 @@ struct BlockEpilogueHcV0Vf {
+         for (uint32_t row = 0; row < rows; ++row) {
+             WaitFlag<HardEvent::MTE3_MTE2>(0);
+             HcCopyGmToUb(input, gi[static_cast<uint64_t>(row) * D], D);
++            if (fuseCombine) {
++                HcCopyGmToUb(blkUb, gblk[static_cast<uint64_t>(row) * H], H);
++                if (hasPrevInj) {
++                    DataCopyExtParams cp(1u, 4u * static_cast<int64_t>(sizeof(E)), 0u, 0u, 0u);
++                    DataCopyPadExtParams<E> pad(false, 0u, 0u, 0);
++                    DataCopyPad(pinjUb, gpinj[static_cast<uint64_t>(row) * 4u], cp, pad);
++                }
++            }
+             SetFlag<HardEvent::MTE2_V>(0);
+             WaitFlag<HardEvent::MTE2_V>(0);
+-            if (hasGamma)
+-                asc_vf_call<HcV0NormVf<E, true>>(reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
+-                                                 reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
+-                                                 reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), eps);
+-            else
+-                asc_vf_call<HcV0NormVf<E, false>>(reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
+-                                                  reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
+-                                                  reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), eps);
++            if (fuseCombine) {
++                float inj0 = 1.0f, inj1 = 1.0f, inj2 = 1.0f, inj3 = 1.0f;
++                if (hasPrevInj) {
++                    Cast(pinjF32, pinjUb, RoundMode::CAST_NONE, 4u);
++                    SetFlag<HardEvent::V_S>(0);
++                    WaitFlag<HardEvent::V_S>(0);
++                    inj0 = pinjF32.GetValue(0);
++                    inj1 = pinjF32.GetValue(1);
++                    inj2 = pinjF32.GetValue(2);
++                    inj3 = pinjF32.GetValue(3);
++                }
++                if (hasGamma) {
++                    if (hasPrevInj)
++                        asc_vf_call<HcV0CombineNormVf<E, true, true, H>>(
++                            reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(blkUb.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), inj0, inj1, inj2, inj3, eps);
++                    else
++                        asc_vf_call<HcV0CombineNormVf<E, true, false, H>>(
++                            reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(blkUb.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), inj0, inj1, inj2, inj3, eps);
++                } else {
++                    if (hasPrevInj)
++                        asc_vf_call<HcV0CombineNormVf<E, false, true, H>>(
++                            reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(blkUb.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), inj0, inj1, inj2, inj3, eps);
++                    else
++                        asc_vf_call<HcV0CombineNormVf<E, false, false, H>>(
++                            reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ E*>(blkUb.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), inj0, inj1, inj2, inj3, eps);
++                }
++            } else {
++                if (hasGamma)
++                    asc_vf_call<HcV0NormVf<E, true, H>>(reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
++                                                        reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
++                                                        reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), eps);
++                else
++                    asc_vf_call<HcV0NormVf<E, false, H>>(reinterpret_cast<__ubuf__ E*>(output.GetPhyAddr()),
++                                                         reinterpret_cast<__ubuf__ E*>(input.GetPhyAddr()),
++                                                         reinterpret_cast<__ubuf__ float*>(gammaUb.GetPhyAddr()), eps);
++            }
+             SetFlag<HardEvent::V_MTE3>(0);
+             WaitFlag<HardEvent::V_MTE3>(0);
++            if (fuseCombine) {
++                HcCopyUbToGm(gi[static_cast<uint64_t>(row) * D], input, D);
++            }
+             HcCopyUbToGm(go[static_cast<uint64_t>(row) * D], output, D);
+             SetFlag<HardEvent::MTE3_MTE2>(0);
+         }
+diff --git a/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_c0_n4k.hpp b/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_c0_n4k.hpp
+index 4231956..eae84fb 100644
+--- a/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_c0_n4k.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_c0_n4k.hpp
+@@ -23,15 +23,16 @@ CATLASS_DEVICE void Preload(Arch::Resource<Tag>& resource, Tensor& src, uint32_t
+     typename Copy::template CopyGmToL1B<Tensor> copy;
+     copy(dst, src);
+ }
+-template <class E, class Tag, uint32_t TM, uint32_t AK, uint32_t FullK>
++template <class E, class Tag, uint32_t TM, uint32_t AK, uint32_t FullK, uint32_t D = 10240u, uint32_t R = 320u>
+ CATLASS_DEVICE void Cube(Arch::Resource<Tag>& resource, GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR partial,
+                          GM_ADDR gatePartial, uint32_t M, uint32_t split, bool gate, bool dedicatedGate,
+                          uint32_t gateCols, uint32_t gateRows, Callback const& ready)
+ {
+     using namespace AscendC;
+-    constexpr uint32_t ABytes = TM * AK * 2u * 2u, BBytes = FullK * 80u * 2u;
++    constexpr uint32_t DN = R / 4u;
++    constexpr uint32_t ABytes = TM * AK * 2u * 2u, BBytes = FullK * DN * 2u;
+     static_assert(ABytes + BBytes + FullK * 16u * 2u <= Tag::L1_SIZE, "N4K L1 capacity");
+-    const uint32_t id = GetBlockIdx(), tasks = 4u * split, blocks = 10240u / 32u;
++    const uint32_t id = GetBlockIdx(), tasks = 4u * split, blocks = D / 32u;
+     const bool down = id < tasks;
+     const bool gateTask = gate && (dedicatedGate ? (id >= tasks && id < tasks + split) : (down && id % 4u == 0u));
+     const uint32_t dk = down ? id / 4u : 0u, dn = id % 4u;
+@@ -43,15 +44,15 @@ CATLASS_DEVICE void Cube(Arch::Resource<Tag>& resource, GM_ADDR x, GM_ADDR wd, G
+     gx.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(x));
+     gd.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(wd));
+     gg.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(wg));
+-    auto ta = tla::MakeTensor(gx, tla::MakeLayout<E, layout::RowMajor>(M, 10240u), Arch::PositionGM{});
+-    auto tb = tla::MakeTensor(gd, tla::MakeLayout<E, layout::ColumnMajor>(10240u, 320u), Arch::PositionGM{});
+-    auto tg = tla::MakeTensor(gg, tla::MakeLayout<E, layout::ColumnMajor>(10240u, 4u), Arch::PositionGM{});
++    auto ta = tla::MakeTensor(gx, tla::MakeLayout<E, layout::RowMajor>(M, D), Arch::PositionGM{});
++    auto tb = tla::MakeTensor(gd, tla::MakeLayout<E, layout::ColumnMajor>(D, R), Arch::PositionGM{});
++    auto tg = tla::MakeTensor(gg, tla::MakeLayout<E, layout::ColumnMajor>(D, 4u), Arch::PositionGM{});
+     auto a = GetTile(ta, tla::MakeCoord(0u, ko), tla::MakeShape(M, kn));
+-    auto b = GetTile(tb, tla::MakeCoord(ko, dn * 80u), tla::MakeShape(kn, 80u));
++    auto b = GetTile(tb, tla::MakeCoord(ko, dn * DN), tla::MakeShape(kn, DN));
+     auto ga = GetTile(ta, tla::MakeCoord(0u, gko), tla::MakeShape(M, gkn));
+     auto g = GetTile(tg, tla::MakeCoord(gko, 0u), tla::MakeShape(gkn, 4u));
+     if (down)
+-        Preload<E, Tag, FullK, 80u>(resource, b, ABytes);
++        Preload<E, Tag, FullK, DN>(resource, b, ABytes);
+     if (gateTask)
+         Preload<E, Tag, FullK, 16u>(resource, g, ABytes + BBytes);
+     SetFlag<HardEvent::MTE2_MTE1>(6);
+@@ -65,13 +66,13 @@ CATLASS_DEVICE void Cube(Arch::Resource<Tag>& resource, GM_ADDR x, GM_ADDR wd, G
+     using Tile = Gemm::Tile::TileMmadTla<Tag, E, typename Copy::LayoutTagL1A>;
+     if (down) {
+         GlobalTensor<float> out;
+-        out.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial) + static_cast<int64_t>(dk) * M * 320u + dn * 80u);
+-        auto dst = tla::MakeTensor(out, tla::MakeLayout<float, layout::RowMajor>(M, 320u), Arch::PositionGM{});
+-        auto tile = GetTile(dst, tla::MakeCoord(0u, 0u), tla::MakeShape(M, 80u));
+-        using L1 = tla::Shape<tla::Int<TM>, tla::Int<80>, tla::Int<AK>>;
+-        using L0 = tla::Shape<tla::Int<TM>, tla::Int<80>, tla::Int<L0K>>;
++        out.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial) + static_cast<int64_t>(dk) * M * R + dn * DN);
++        auto dst = tla::MakeTensor(out, tla::MakeLayout<float, layout::RowMajor>(M, R), Arch::PositionGM{});
++        auto tile = GetTile(dst, tla::MakeCoord(0u, 0u), tla::MakeShape(M, DN));
++        using L1 = tla::Shape<tla::Int<TM>, tla::Int<DN>, tla::Int<AK>>;
++        using L0 = tla::Shape<tla::Int<TM>, tla::Int<DN>, tla::Int<L0K>>;
+         Gemm::Block::BlockMmadC0FullBA1B4Tla<P, L1, L0, E, E, float, void, Copy, Tile, FullK> mm(resource, ABytes);
+-        mm(a, b, tile, GemmCoord{M, 80u, kn});
++        mm(a, b, tile, GemmCoord{M, DN, kn});
+     }
+     if (gateTask) {
+         GlobalTensor<float> out;
+diff --git a/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_hc_small_fused_kernel.hpp b/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_hc_small_fused_kernel.hpp
+index dc97dd1..1562e1b 100644
+--- a/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_hc_small_fused_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch35/small_model_a1b4/a1b4_hc_small_fused_kernel.hpp
+@@ -25,15 +25,24 @@
+ #include "a1b4_c0_n4k.hpp"
+ namespace Catlass::Gemm::Kernel::SmallModelA1B4 {
+ // Architecture35 header only; both C0 producer/completion and C1 consumer share this exact guard.
++CATLASS_DEVICE constexpr bool HcIsA1B4Shape(uint32_t d, uint32_t r, uint32_t c, uint32_t h)
++{
++    return c == 4u && ((d == 10240u && r == 320u && h == 2560u) || (d == 8192u && r == 256u && h == 2048u));
++}
++
+ template <class Tiling>
+ CATLASS_DEVICE bool HcUseC1A1B4(Tiling const& td, GM_ADDR downCache, GM_ADDR upCache)
+ {
+-    return (td.M >= 1u && td.M < HC_SMALL_M_THRESH) && td.D == 10240u && td.R == 320u && td.C == 4u && td.H == 2560u &&
++    return (td.M >= 1u && td.M < HC_SMALL_M_THRESH) && HcIsA1B4Shape(td.D, td.R, td.C, td.H) &&
+            td.usedAic >= 16u && downCache == nullptr && upCache == nullptr && td.needBackward == 0u;
+ }
+ constexpr uint32_t HC_C1_B4_BASE = 452u * 1024u, HC_C1_B4_BYTES = 60u * 1024u;
+-template <class E>
++template <class E, uint32_t K = 320u, uint32_t D = 10240u, uint32_t H = 2560u, uint32_t N = 96u>
+ struct HcC1B4BatchHook {
++    static constexpr uint32_t Tiles = (H + N - 1u) / N;
++    static constexpr uint32_t TailN = H - (Tiles - 1u) * N;
++    static constexpr uint32_t B4Bytes = K * N * 2u;
++    static constexpr uint32_t B4Base = Arch::Ascend950::L1_SIZE - B4Bytes;
+     Arch::Resource<Arch::Ascend950>& resource;
+     GM_ADDR wu;
+     uint32_t M;
+@@ -43,18 +52,18 @@ struct HcC1B4BatchHook {
+         if (!enabled)
+             return;
+         uint32_t id = AscendC::GetBlockIdx();
+-        if (id >= 27u)
++        if (id >= Tiles)
+             return;
+-        uint32_t hn = id == 26u ? 64u : 96u, count = M <= 128u ? 1u : 3u;
++        uint32_t hn = id == (Tiles - 1u) ? TailN : N, count = M <= 128u ? 1u : 3u;
+         AscendC::GlobalTensor<E> gm;
+         gm.SetGlobalBuffer(reinterpret_cast<__gm__ E*>(wu));
+-        auto src = tla::MakeTensor(gm, tla::MakeLayout<E, layout::ColumnMajor>(320u, 10240u), Arch::PositionGM{});
++        auto src = tla::MakeTensor(gm, tla::MakeLayout<E, layout::ColumnMajor>(K, D), Arch::PositionGM{});
+         using Copy = Gemm::Tile::PackedTileCopyTla<Arch::Ascend950, E, layout::RowMajor, E, layout::ColumnMajor, float,
+                                                    layout::RowMajor, void>;
+         for (uint32_t c = 0; c < count; ++c) {
+-            auto tile = GetTile(src, tla::MakeCoord(0u, c * 2560u + id * 96u), tla::MakeShape(320u, hn));
+-            auto dst = tla::MakeTensor(resource.l1Buf.template GetBufferByByte<E>(HC_C1_B4_BASE - c * HC_C1_B4_BYTES),
+-                                       tla::MakeLayout<E, typename Copy::LayoutTagL1B>(tla::Int<320>{}, tla::Int<96>{}),
++            auto tile = GetTile(src, tla::MakeCoord(0u, c * H + id * N), tla::MakeShape(K, hn));
++            auto dst = tla::MakeTensor(resource.l1Buf.template GetBufferByByte<E>(B4Base - c * B4Bytes),
++                                       tla::MakeLayout<E, typename Copy::LayoutTagL1B>(tla::Int<K>{}, tla::Int<N>{}),
+                                        Arch::PositionL1{});
+             typename Copy::template CopyGmToL1B<decltype(tile)> cp;
+             cp(dst, tile);
+@@ -389,7 +398,8 @@ CATLASS_DEVICE void HcC0PreloadB(Resource& resource, Tensor& src, uint32_t offse
+ 
+ constexpr uint32_t HC_V0_ROWS_PER_BLOCK = 256u;
+ 
+-template <class E, uint32_t TM, uint32_t AK, uint32_t AS, uint32_t DBK, uint32_t GBK, bool Direct, class Tiling>
++template <class E, uint32_t TM, uint32_t AK, uint32_t AS, uint32_t DBK, uint32_t GBK, bool Direct, class Tiling,
++          uint32_t DN = 160u>
+ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR downPreAct, GM_ADDR gateOut, GM_ADDR c0,
+                                    GM_ADDR partial, Tiling const& td, GM_ADDR fusedAct = nullptr,
+                                    GM_ADDR fusedInject = nullptr, GM_ADDR c1Weights = nullptr,
+@@ -400,8 +410,11 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+     using LA = layout::RowMajor;
+     using LB = layout::ColumnMajor;
+     using LC = layout::RowMajor;
++    constexpr uint32_t HookK = 2u * DN;
++    constexpr uint32_t HookD = (DN == 128u) ? 8192u : 10240u;
++    constexpr uint32_t HookH = HookD / 4u;
+     constexpr uint32_t GTM = Direct ? 256u : 128u;
+-    constexpr uint32_t ABytes = TM * AK * 2u * AS, DBytes = DBK * 160u * 2u;
++    constexpr uint32_t ABytes = TM * AK * 2u * AS, DBytes = DBK * DN * 2u;
+     static_assert(ABytes + DBytes + GBK * 16u * 2u <= ArchTag::L1_SIZE || Direct, "combined L1 overflow");
+     uint32_t M = td.M, r = td.R, d = td.D, cores = td.usedAic, id = GetBlockIdx();
+     if ASCEND_IS_AIV {
+@@ -410,7 +423,7 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+     bool gate = td.useCombine != 0u;
+     constexpr bool fast = std::is_same_v<E, bfloat16_t>;
+     bool reserve = fast && gate && M <= 128u;
+-    uint32_t mn = (r + 159u) / 160u;
++    uint32_t mn = (r + DN - 1u) / DN;
+     uint32_t minSplit = (d + DBK - 1u) / DBK;
+     uint32_t availableSplit = (cores - (reserve ? cores / 4u : 0u)) / mn;
+     uint32_t sk = availableSplit > minSplit ? availableSplit : minSplit;
+@@ -433,7 +446,7 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+         const uint32_t taskId = physicalId + pass * cores;
+         uint32_t gateRank = pass == 0u ? (physicalId + cores - downTasks % cores) % cores : gateTasks;
+         const uint32_t id = taskId;
+-        uint32_t dk = id % sk, tile = id / sk, mo = tile / 2u * TM, no = tile % 2u * 160u;
++        uint32_t dk = id % sk, tile = id / sk, mo = tile / 2u * TM, no = tile % 2u * DN;
+         uint32_t blocks = d / 32u, dbase = blocks / sk, dextra = blocks % sk;
+         uint32_t dko = (dk * dbase + (dk < dextra ? dk : dextra)) * 32u, dlen = (dbase + (dk < dextra ? 1u : 0u)) * 32u;
+         if constexpr (fast && !Direct) {
+@@ -453,10 +466,10 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+             auto ta = tla::MakeTensor(ga, tla::MakeLayout<E, LA>(M, d), Arch::PositionGM{});
+             auto tb = tla::MakeTensor(gb, tla::MakeLayout<E, LB>(d, r), Arch::PositionGM{});
+             auto tg = tla::MakeTensor(gg, tla::MakeLayout<E, LB>(d, 4u), Arch::PositionGM{});
+-            auto b = GetTile(tb, tla::MakeCoord(dko, no), tla::MakeShape(dlen, 160u));
++            auto b = GetTile(tb, tla::MakeCoord(dko, no), tla::MakeShape(dlen, DN));
+             auto g = GetTile(tg, tla::MakeCoord(gko, 0), tla::MakeShape(glen, 4u));
+             if (id < downTasks)
+-                HcC0PreloadB<E, DBK, 160u>(resource, b, ABytes);
++                HcC0PreloadB<E, DBK, DN>(resource, b, ABytes);
+             if (gate && gateRank < gateTasks)
+                 HcC0PreloadB<E, GBK, 16u>(resource, g, gateOffset);
+             SetFlag<HardEvent::MTE2_MTE1>(6);
+@@ -465,8 +478,8 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+             WaitFlag<HardEvent::MTE1_MTE2>(7);
+             if (id < downTasks) {
+                 using P = Gemm::MmadPingpongPreLoad<ArchTag, false, false, 1, false, AS, 1, 2, 2>;
+-                using L1 = tla::Shape<tla::Int<TM>, tla::Int<160>, tla::Int<AK>>;
+-                using L0 = tla::Shape<tla::Int<TM>, tla::Int<160>, tla::Int<(AK < 64 ? AK : 64)>>;
++                using L1 = tla::Shape<tla::Int<TM>, tla::Int<DN>, tla::Int<AK>>;
++                using L0 = tla::Shape<tla::Int<TM>, tla::Int<DN>, tla::Int<(AK < 64 ? AK : 64)>>;
+                 using Copy = Gemm::Tile::PackedTileCopyTla<ArchTag, E, LA, E, LB, float, LC, void>;
+                 using Tile = Gemm::Tile::TileMmadTla<ArchTag, E, typename Copy::LayoutTagL1A>;
+                 using MM = Gemm::Block::BlockMmadC0FullBA1B4Tla<P, L1, L0, E, E, float, void, Copy, Tile, DBK>;
+@@ -485,11 +498,11 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+                     gp.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial) + static_cast<int64_t>(dk) * M * r);
+                     auto tp = tla::MakeTensor(gp, tla::MakeLayout<float, LC>(M, r), Arch::PositionGM{});
+                     auto a = GetTile(ta, tla::MakeCoord(mo, dko), tla::MakeShape(am, dlen));
+-                    auto o = GetTile(tp, tla::MakeCoord(mo, no), tla::MakeShape(am, 160u));
+-                    HcC1B4BatchHook<E> hook{
++                    auto o = GetTile(tp, tla::MakeCoord(mo, no), tla::MakeShape(am, DN));
++                    HcC1B4BatchHook<E, HookK, HookD, HookH> hook{
+                         resource, c1Weights, M,
+                         c1Weights != nullptr && pass + 1u == passes && (!gate || gateRank >= gateTasks)};
+-                    mm(a, b, o, GemmCoord{am, 160u, dlen}, EmptyClass{}, Callback{}, Callback{}, MakeCallback(&hook));
++                    mm(a, b, o, GemmCoord{am, DN, dlen}, EmptyClass{}, Callback{}, Callback{}, MakeCallback(&hook));
+                 }
+             }
+             if (gate && gateRank < gateTasks) {
+@@ -510,8 +523,8 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+                     auto tp = tla::MakeTensor(gp, tla::MakeLayout<float, LC>(M, 32u), Arch::PositionGM{});
+                     auto a = GetTile(ta, tla::MakeCoord(gmo, gko), tla::MakeShape(am, glen));
+                     auto o = GetTile(tp, tla::MakeCoord(gmo, 0), tla::MakeShape(am, 4u));
+-                    HcC1B4BatchHook<E> hook{resource, c1Weights, M,
+-                                            c1Weights != nullptr && pass + 1u == passes && true};
++                    HcC1B4BatchHook<E, HookK, HookD, HookH> hook{resource, c1Weights, M,
++                                                                 c1Weights != nullptr && pass + 1u == passes && true};
+                     mm(a, g, o, GemmCoord{am, 4u, glen}, EmptyClass{}, Callback{}, Callback{}, MakeCallback(&hook));
+                 }
+             }
+@@ -527,7 +540,7 @@ CATLASS_DEVICE void HcC0FullBStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR do
+     }
+     if ASCEND_IS_AIC {
+         if (c1Weights != nullptr && GetBlockIdx() >= downTasks && !gate) {
+-            HcC1B4BatchHook<E> hook{resource, c1Weights, M, true};
++            HcC1B4BatchHook<E, HookK, HookD, HookH> hook{resource, c1Weights, M, true};
+             hook();
+         }
+         HcAicSet(FLAG_C0_0);
+@@ -573,12 +586,25 @@ CATLASS_DEVICE void HcC0N4KStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR part
+     const bool dedicated = gate && td.usedAic - 4u * td.splitkFactor >= td.splitkFactor;
+     if ASCEND_IS_AIC {
+         C0N4Ready ready;
+-        if (td.splitkFactor >= 5u)
+-            C0N4K::Cube<E, Arch::Ascend950, 64u, 512u, 2048u>(resource, x, wd, wg, partial, gp, td.M, td.splitkFactor,
+-                                                              gate, dedicated, 32u, td.M, MakeCallback(&ready));
+-        else
+-            C0N4K::Cube<E, Arch::Ascend950, 64u, 128u, 2560u>(resource, x, wd, wg, partial, gp, td.M, td.splitkFactor,
+-                                                              gate, dedicated, 32u, td.M, MakeCallback(&ready));
++        if (td.D == 8192u && td.R == 256u) {
++            if (td.splitkFactor >= 5u)
++                C0N4K::Cube<E, Arch::Ascend950, 64u, 512u, 2048u, 8192u, 256u>(
++                    resource, x, wd, wg, partial, gp, td.M, td.splitkFactor, gate, dedicated, 32u, td.M,
++                    MakeCallback(&ready));
++            else
++                C0N4K::Cube<E, Arch::Ascend950, 64u, 128u, 2048u, 8192u, 256u>(
++                    resource, x, wd, wg, partial, gp, td.M, td.splitkFactor, gate, dedicated, 32u, td.M,
++                    MakeCallback(&ready));
++        } else {
++            if (td.splitkFactor >= 5u)
++                C0N4K::Cube<E, Arch::Ascend950, 64u, 512u, 2048u, 10240u, 320u>(
++                    resource, x, wd, wg, partial, gp, td.M, td.splitkFactor, gate, dedicated, 32u, td.M,
++                    MakeCallback(&ready));
++            else
++                C0N4K::Cube<E, Arch::Ascend950, 64u, 128u, 2560u, 10240u, 320u>(
++                    resource, x, wd, wg, partial, gp, td.M, td.splitkFactor, gate, dedicated, 32u, td.M,
++                    MakeCallback(&ready));
++        }
+         HcAicSet(FLAG_C0_0);
+     }
+     if ASCEND_IS_AIV {
+@@ -589,7 +615,7 @@ CATLASS_DEVICE void HcC0N4KStage(GM_ADDR x, GM_ADDR wd, GM_ADDR wg, GM_ADDR part
+     }
+ }
+ 
+-template <class Element, uint32_t TM, bool WideK = false>
++template <class Element, uint32_t TM, bool WideK = false, uint32_t K = 320u, uint32_t D = 10240u, uint32_t H = 2560u>
+ CATLASS_DEVICE void HcC1A1B4(GM_ADDR act, GM_ADDR wu, GM_ADDR up, GM_ADDR xn, GM_ADDR mixed, uint32_t M)
+ {
+     using namespace AscendC;
+@@ -597,10 +623,13 @@ CATLASS_DEVICE void HcC1A1B4(GM_ADDR act, GM_ADDR wu, GM_ADDR up, GM_ADDR xn, GM
+     using LA = layout::RowMajor;
+     using LB = layout::ColumnMajor;
+     using LC = layout::RowMajor;
+-    constexpr uint32_t K = 320u, N = 96u, D = 10240u, H = 2560u;
+-    static_assert(TM * K * 2u + 4u * K * N * 2u <= ArchTag::L1_SIZE, "A1B4 logical L1 overflow");
+-    static_assert(TM * K * 2u <= 272u * 1024u, "A overlaps external B4");
+-    static_assert(HC_C1_B4_BASE + HC_C1_B4_BYTES == ArchTag::L1_SIZE, "B4 physical end");
++    constexpr uint32_t N = 96u;
++    constexpr uint32_t Tiles = (H + N - 1u) / N;
++    constexpr uint32_t TailN = H - (Tiles - 1u) * N;
++    constexpr uint32_t B4Bytes = K * N * 2u;
++    constexpr uint32_t B4Base = ArchTag::L1_SIZE - B4Bytes;
++    static_assert(TM * K * 2u + 4u * B4Bytes <= ArchTag::L1_SIZE, "A1B4 logical L1 overflow");
++    static_assert(B4Base + B4Bytes == ArchTag::L1_SIZE, "B4 physical end");
+     uint32_t id = GetBlockIdx();
+     if ASCEND_IS_AIV {
+         id = GetBlockIdx() / HcSubBlockNum();
+@@ -624,10 +653,10 @@ CATLASS_DEVICE void HcC1A1B4(GM_ADDR act, GM_ADDR wu, GM_ADDR up, GM_ADDR xn, GM
+     auto tb = tla::MakeTensor(gb, tla::MakeLayout<Element, LB>(K, D), Arch::PositionGM{});
+     auto tc = tla::MakeTensor(gc, tla::MakeLayout<Element, LC>(M, D), Arch::PositionGM{});
+     if ASCEND_IS_AIC {
+-        if (id < 27u) {
+-            uint32_t hn = id == 26u ? 64u : 96u, early = M <= 128u ? 1u : 3u;
++        if (id < Tiles) {
++            uint32_t hn = id == (Tiles - 1u) ? TailN : N;
+             for (uint32_t c = 0; c < 4u; ++c) {
+-                mm.BindBSlot(resource, c, HC_C1_B4_BASE - c * HC_C1_B4_BYTES);
++                mm.BindBSlot(resource, c, B4Base - c * B4Bytes);
+                 auto b = GetTile(tb, tla::MakeCoord(0u, c * H + id * N), tla::MakeShape(K, hn));
+                 mm.PreloadBSlot(c, b, hn);
+             }
+@@ -828,14 +857,15 @@ CATLASS_DEVICE void HcC1TileEpilogue(GM_ADDR act, GM_ADDR wu, GM_ADDR up, GM_ADD
+ template <class Element, class Tiling>
+ CATLASS_DEVICE void HcSmallFusedGeneric(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR wg, GM_ADDR gamma, GM_ADDR mixed,
+                                         GM_ADDR inject, GM_ADDR invRms, GM_ADDR downCache, GM_ADDR upCache, GM_ADDR ws,
+-                                        Tiling const& td)
++                                        Tiling const& td, GM_ADDR prevBlockOut = nullptr, GM_ADDR prevInject = nullptr)
+ {
+     using namespace AscendC;
+     using ArchTag = Arch::Ascend950;
+     const uint32_t M = td.M, d = td.D, r = td.R, c = td.C, cores = td.usedAic;
+     const bool gate = td.useCombine != 0;
+     const bool b4 = HcUseC1A1B4(td, downCache, upCache);
+-    const bool fuse = (M >= 1u && M < HC_SMALL_M_THRESH) && d == 10240u && r == 320u && c == 4u && cores >= 16u &&
++    const bool is8k = (d == 8192u && r == 256u && c == 4u && td.H == 2048u);
++    const bool fuse = (M >= 1u && M < HC_SMALL_M_THRESH) && HcIsA1B4Shape(d, r, c, td.H) && cores >= 16u &&
+                       downCache == nullptr && upCache == nullptr && td.needBackward == 0u;
+     GM_ADDR xn = ws;
+     GM_ADDR act = xn + static_cast<int64_t>(M) * d * static_cast<int64_t>(sizeof(Element));
+@@ -855,10 +885,21 @@ CATLASS_DEVICE void HcSmallFusedGeneric(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_AD
+             cores, begin, end);
+         if (begin < end) {
+             if (fuse) {
+-                Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element> v0vf;
+-                v0vf(resource, x + static_cast<int64_t>(begin) * d * sizeof(Element),
+-                     xn + static_cast<int64_t>(begin) * d * sizeof(Element), gamma, end - begin, td.eps,
+-                     td.hasGamma != 0u);
++                GM_ADDR pBlkRow = prevBlockOut == nullptr ? nullptr :
++                    prevBlockOut + static_cast<int64_t>(begin) * td.H * sizeof(Element);
++                GM_ADDR pInjRow = prevInject == nullptr ? nullptr :
++                    prevInject + static_cast<int64_t>(begin) * c * sizeof(Element);
++                if (is8k) {
++                    Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2048u> v0vf;
++                    v0vf(resource, x + static_cast<int64_t>(begin) * d * sizeof(Element),
++                         xn + static_cast<int64_t>(begin) * d * sizeof(Element), gamma, end - begin, td.eps,
++                         td.hasGamma != 0u, pBlkRow, pInjRow);
++                } else {
++                    Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2560u> v0vf;
++                    v0vf(resource, x + static_cast<int64_t>(begin) * d * sizeof(Element),
++                         xn + static_cast<int64_t>(begin) * d * sizeof(Element), gamma, end - begin, td.eps,
++                         td.hasGamma != 0u, pBlkRow, pInjRow);
++                }
+             } else {
+                 Epilogue::BlockEpilogueHcV0<Element> v0;
+                 v0(resource, x + static_cast<int64_t>(begin) * d * static_cast<int64_t>(sizeof(Element)),
+@@ -872,11 +913,13 @@ CATLASS_DEVICE void HcSmallFusedGeneric(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_AD
+         HcAivSyncAll();
+         HcAivSet(FLAG_V0);
+     }
+-    if ((M >= 1u && M < HC_SMALL_M_THRESH) && d == 10240u && r == 320u && c == 4u && cores >= 16u &&
+-        downCache == nullptr && upCache == nullptr && td.needBackward == 0u) {
+-        HcC0FullBStage<Element, 128u, 128u, 2u, 1024u, 1280u, false>(xn, wd, wg, rawDownRead, rawGate, workspaceRawBase,
+-                                                                     partial, td, fuse ? act : nullptr,
+-                                                                     fuse ? inject : nullptr, nullptr);
++    if (fuse) {
++        if (is8k)
++            HcC0FullBStage<Element, 128u, 128u, 2u, 1024u, 1024u, false, Tiling, 128u>(
++                xn, wd, wg, rawDownRead, rawGate, workspaceRawBase, partial, td, act, inject, nullptr);
++        else
++            HcC0FullBStage<Element, 128u, 128u, 2u, 1024u, 1280u, false, Tiling, 160u>(
++                xn, wd, wg, rawDownRead, rawGate, workspaceRawBase, partial, td, act, inject, nullptr);
+     } else {
+         if ASCEND_IS_AIC {
+             HcAicWait(FLAG_V0);
+@@ -907,10 +950,17 @@ CATLASS_DEVICE void HcSmallFusedGeneric(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_AD
+         HcAivSet(FLAG_V1);
+     }
+     if (b4) {
+-        if (M <= 128u)
+-            HcC1A1B4<Element, 128u, std::is_same_v<Element, bfloat16_t>>(act, wu, up, xn, mixed, M);
+-        else
+-            HcC1A1B4<Element, 256u>(act, wu, up, xn, mixed, M);
++        if (is8k) {
++            if (M <= 128u)
++                HcC1A1B4<Element, 128u, std::is_same_v<Element, bfloat16_t>, 256u, 8192u, 2048u>(act, wu, up, xn, mixed, M);
++            else
++                HcC1A1B4<Element, 256u, false, 256u, 8192u, 2048u>(act, wu, up, xn, mixed, M);
++        } else {
++            if (M <= 128u)
++                HcC1A1B4<Element, 128u, std::is_same_v<Element, bfloat16_t>, 320u, 10240u, 2560u>(act, wu, up, xn, mixed, M);
++            else
++                HcC1A1B4<Element, 256u, false, 320u, 10240u, 2560u>(act, wu, up, xn, mixed, M);
++        }
+     } else if (M <= 128u)
+         HcC1TileEpilogue<Element, 96u, 128u, 128u, 32u, false>(act, wu, up, xn, mixed, M, r, d, td.H, cores, c,
+                                                                td.needBackward == 0u);
+@@ -925,7 +975,7 @@ CATLASS_DEVICE void HcSmallFusedGeneric(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_AD
+ template <class Element, bool CacheOptimized = false, class Tiling>
+ CATLASS_DEVICE void HcSmallFusedFast(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR wg, GM_ADDR gamma, GM_ADDR mixed,
+                                      GM_ADDR inject, GM_ADDR invRms, GM_ADDR downCache, GM_ADDR upCache, GM_ADDR ws,
+-                                     Tiling const& td)
++                                     Tiling const& td, GM_ADDR prevBlockOut = nullptr, GM_ADDR prevInject = nullptr)
+ {
+     if constexpr (std::is_same_v<Element, bfloat16_t> || std::is_same_v<Element, half>) {
+         using namespace AscendC;
+@@ -933,7 +983,8 @@ CATLASS_DEVICE void HcSmallFusedFast(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR
+         const uint32_t M = td.M, d = td.D, r = td.R, c = td.C, cores = td.usedAic;
+         const bool gate = td.useCombine != 0;
+         const bool b4 = CacheOptimized || HcUseC1A1B4(td, downCache, upCache);
+-        const bool fuse = (M >= 1u && M < HC_SMALL_M_THRESH) && d == 10240u && r == 320u && c == 4u && cores >= 16u &&
++        const bool is8k = (d == 8192u && r == 256u && c == 4u && td.H == 2048u);
++        const bool fuse = (M >= 1u && M < HC_SMALL_M_THRESH) && HcIsA1B4Shape(d, r, c, td.H) && cores >= 16u &&
+                           downCache == nullptr && upCache == nullptr && td.needBackward == 0u;
+         // Two down column tiles and at least 20 cores give one C0 task pass.
+         const bool pipelineRows = TILING_KEY_IS(7) && fuse && !gate && M > HC_V0_ROWS_PER_BLOCK && cores >= 20u;
+@@ -955,24 +1006,46 @@ CATLASS_DEVICE void HcSmallFusedFast(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR
+                 invRms != nullptr ? c * static_cast<int64_t>(sizeof(float)) : d * static_cast<int64_t>(sizeof(Element)),
+                 cores, begin, end);
+             if (pipelineRows) {
+-                Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element> v0;
+                 for (uint32_t row = 0; row < M; row += HC_V0_ROWS_PER_BLOCK) {
+                     const uint32_t rows = M - row < HC_V0_ROWS_PER_BLOCK ? M - row : HC_V0_ROWS_PER_BLOCK;
+                     uint32_t first = 0u, last = 0u;
+                     HcAivRowRange(rows, d * sizeof(Element), cores, first, last);
+                     if (first < last) {
+                         const uint64_t offset = static_cast<uint64_t>(row + first) * d * sizeof(Element);
+-                        v0(resource, x + offset, xn + offset, gamma, last - first, td.eps, td.hasGamma != 0u);
++                        GM_ADDR pBlkRow = prevBlockOut == nullptr ? nullptr :
++                            prevBlockOut + static_cast<uint64_t>(row + first) * td.H * sizeof(Element);
++                        GM_ADDR pInjRow = prevInject == nullptr ? nullptr :
++                            prevInject + static_cast<uint64_t>(row + first) * c * sizeof(Element);
++                        if (is8k) {
++                            Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2048u> v0;
++                            v0(resource, x + offset, xn + offset, gamma, last - first, td.eps, td.hasGamma != 0u,
++                               pBlkRow, pInjRow);
++                        } else {
++                            Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2560u> v0;
++                            v0(resource, x + offset, xn + offset, gamma, last - first, td.eps, td.hasGamma != 0u,
++                               pBlkRow, pInjRow);
++                        }
+                     }
+                     HcAivSyncAll();
+                     HcAivSet(FLAG_V0);
+                 }
+             } else if (begin < end) {
+                 if (fuse) {
+-                    Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element> v0vf;
+-                    v0vf(resource, x + static_cast<int64_t>(begin) * d * sizeof(Element),
+-                         xn + static_cast<int64_t>(begin) * d * sizeof(Element), gamma, end - begin, td.eps,
+-                         td.hasGamma != 0u);
++                    GM_ADDR pBlkRow = prevBlockOut == nullptr ? nullptr :
++                        prevBlockOut + static_cast<int64_t>(begin) * td.H * sizeof(Element);
++                    GM_ADDR pInjRow = prevInject == nullptr ? nullptr :
++                        prevInject + static_cast<int64_t>(begin) * c * sizeof(Element);
++                    if (is8k) {
++                        Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2048u> v0vf;
++                        v0vf(resource, x + static_cast<int64_t>(begin) * d * sizeof(Element),
++                             xn + static_cast<int64_t>(begin) * d * sizeof(Element), gamma, end - begin, td.eps,
++                             td.hasGamma != 0u, pBlkRow, pInjRow);
++                    } else {
++                        Epilogue::SmallModelA1B4::BlockEpilogueHcV0Vf<Element, 2560u> v0vf;
++                        v0vf(resource, x + static_cast<int64_t>(begin) * d * sizeof(Element),
++                             xn + static_cast<int64_t>(begin) * d * sizeof(Element), gamma, end - begin, td.eps,
++                             td.hasGamma != 0u, pBlkRow, pInjRow);
++                    }
+                 } else {
+                     Epilogue::BlockEpilogueHcV0<Element> v0;
+                     v0(resource, x + static_cast<int64_t>(begin) * d * static_cast<int64_t>(sizeof(Element)),
+@@ -991,12 +1064,15 @@ CATLASS_DEVICE void HcSmallFusedFast(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR
+         }
+         if constexpr (TILING_KEY_IS(4) || TILING_KEY_IS(14)) {
+             HcC0N4KStage<Element>(xn, wd, wg, partial, act, inject, td);
+-        } else if (CacheOptimized ||
+-                   ((M >= 1u && M < HC_SMALL_M_THRESH) && d == 10240u && r == 320u && c == 4u && cores >= 16u &&
+-                    downCache == nullptr && upCache == nullptr && td.needBackward == 0u)) {
+-            HcC0FullBStage<Element, 128u, 128u, 2u, 1024u, 1280u, false>(
+-                xn, wd, wg, rawDownRead, rawGate, workspaceRawBase, partial, td, fuse ? act : nullptr,
+-                fuse ? inject : nullptr, nullptr, pipelineRows);
++        } else if (CacheOptimized || fuse) {
++            if (is8k)
++                HcC0FullBStage<Element, 128u, 128u, 2u, 1024u, 1024u, false, Tiling, 128u>(
++                    xn, wd, wg, rawDownRead, rawGate, workspaceRawBase, partial, td, fuse ? act : nullptr,
++                    fuse ? inject : nullptr, nullptr, pipelineRows);
++            else
++                HcC0FullBStage<Element, 128u, 128u, 2u, 1024u, 1280u, false, Tiling, 160u>(
++                    xn, wd, wg, rawDownRead, rawGate, workspaceRawBase, partial, td, fuse ? act : nullptr,
++                    fuse ? inject : nullptr, nullptr, pipelineRows);
+         } else {
+             if ASCEND_IS_AIC {
+                 HcAicWait(FLAG_V0);
+@@ -1034,11 +1110,19 @@ CATLASS_DEVICE void HcSmallFusedFast(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR
+             HcAivSet(FLAG_V1);
+         }
+         if (b4) {
+-            if (M <= 128u)
+-                HcC1A1B4<Element, 128u, CacheOptimized || std::is_same_v<Element, bfloat16_t>>(act, wu, up, xn, mixed,
+-                                                                                               M);
+-            else
+-                HcC1A1B4<Element, 256u>(act, wu, up, xn, mixed, M);
++            if (is8k) {
++                if (M <= 128u)
++                    HcC1A1B4<Element, 128u, CacheOptimized || std::is_same_v<Element, bfloat16_t>, 256u, 8192u, 2048u>(
++                        act, wu, up, xn, mixed, M);
++                else
++                    HcC1A1B4<Element, 256u, false, 256u, 8192u, 2048u>(act, wu, up, xn, mixed, M);
++            } else {
++                if (M <= 128u)
++                    HcC1A1B4<Element, 128u, CacheOptimized || std::is_same_v<Element, bfloat16_t>, 320u, 10240u, 2560u>(
++                        act, wu, up, xn, mixed, M);
++                else
++                    HcC1A1B4<Element, 256u, false, 320u, 10240u, 2560u>(act, wu, up, xn, mixed, M);
++            }
+         } else if (M <= 128u) {
+             HcC1TileEpilogue<Element, 96u, 128u, 128u, 32u, false>(act, wu, up, xn, mixed, M, r, d, td.H, cores, c,
+                                                                    td.needBackward == 0u);
+@@ -1054,15 +1138,17 @@ CATLASS_DEVICE void HcSmallFusedFast(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR
+ template <class Element, class Tiling>
+ CATLASS_DEVICE void HcSmallFused(GM_ADDR x, GM_ADDR wd, GM_ADDR wu, GM_ADDR wg, GM_ADDR gamma, GM_ADDR mixed,
+                                  GM_ADDR inject, GM_ADDR invRms, GM_ADDR downCache, GM_ADDR upCache, GM_ADDR ws,
+-                                 Tiling const& td)
++                                 Tiling const& td, GM_ADDR prevBlockOut = nullptr, GM_ADDR prevInject = nullptr)
+ {
+     if constexpr (std::is_same_v<Element, bfloat16_t>) {
+-        if (td.M < HC_SMALL_M_THRESH && td.C == 4u && td.R == 320u && td.H == 2560u && td.usedAic >= 16u) {
+-            HcSmallFusedFast<Element>(x, wd, wu, wg, gamma, mixed, inject, invRms, downCache, upCache, ws, td);
++        if (td.M < HC_SMALL_M_THRESH && HcIsA1B4Shape(td.D, td.R, td.C, td.H) && td.usedAic >= 16u) {
++            HcSmallFusedFast<Element>(x, wd, wu, wg, gamma, mixed, inject, invRms, downCache, upCache, ws, td,
++                                      prevBlockOut, prevInject);
+             return;
+         }
+     }
+-    HcSmallFusedGeneric<Element>(x, wd, wu, wg, gamma, mixed, inject, invRms, downCache, upCache, ws, td);
++    HcSmallFusedGeneric<Element>(x, wd, wu, wg, gamma, mixed, inject, invRms, downCache, upCache, ws, td, prevBlockOut,
++                                 prevInject);
+ }
+ 
+ } // namespace Catlass::Gemm::Kernel::SmallModelA1B4
+diff --git a/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp b/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
+index a7db080..2cb4091 100644
+--- a/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
++++ b/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
+@@ -52,7 +52,8 @@ template <class Element, uint32_t C1SwizzleDir, bool SmallN, bool MergeC0 = fals
+           class Tiling = HcForwardMulSumTilingData>
+ __aicore__ inline void RunHcForward(GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma, GM_ADDR mixed,
+                                     GM_ADDR inject, GM_ADDR invRms, GM_ADDR downPreAct, GM_ADDR upPreAct,
+-                                    GM_ADDR userWs, GM_ADDR tiling, const Tiling& tilingData)
++                                    GM_ADDR userWs, GM_ADDR tiling, const Tiling& tilingData,
++                                    GM_ADDR prevBlockOut = nullptr, GM_ADDR prevInject = nullptr)
+ {
+ #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+     using Kernel = std::conditional_t<
+@@ -78,6 +79,12 @@ __aicore__ inline void RunHcForward(GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_AD
+     params.tiling = tiling;
+     params.tilingFromUnpacked = 1;
+     params.tilingUnpacked = &tilingData;
++#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
++    if constexpr (!SmallN) {
++        params.ptrPrevBlockOut = prevBlockOut;
++        params.ptrPrevInject = prevInject;
++    }
++#endif
+     Kernel{}(params);
+ }
+ 
+@@ -114,7 +121,8 @@ __aicore__ inline void RunHcA2FullB(GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_AD
+ } // namespace
+ 
+ extern "C" __global__ __aicore__ void text_gated_residual(GM_ADDR x, GM_ADDR w_down, GM_ADDR w_up, GM_ADDR w_gate,
+-                                                          GM_ADDR gamma, GM_ADDR mixed, GM_ADDR inject, GM_ADDR inv_rms,
++                                                          GM_ADDR gamma, GM_ADDR prev_block_out, GM_ADDR prev_inject,
++                                                          GM_ADDR mixed, GM_ADDR inject, GM_ADDR inv_rms,
+                                                           GM_ADDR down_pre_act, GM_ADDR up_pre_act, GM_ADDR workspace,
+                                                           GM_ADDR tiling)
+ {
+@@ -194,14 +202,25 @@ extern "C" __global__ __aicore__ void text_gated_residual(GM_ADDR x, GM_ADDR w_d
+ #endif
+ #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+     } else if (TILING_KEY_IS(8)) {
++        const bool hasPrevBlk = (tilingData.prevCombineFlags & 1u) != 0u && HcValidGm(prev_block_out);
++        const bool hasPrevInj = hasPrevBlk && (tilingData.prevCombineFlags & 2u) != 0u && HcValidGm(prev_inject);
+         RunHcForward<Element, 0, false, true>(x, w_down, w_up, w_gate, gamma, mixed, inject, inv_rms, down_pre_act,
+-                                              up_pre_act, userWs, tiling, tilingData);
++                                              up_pre_act, userWs, tiling, tilingData,
++                                              hasPrevBlk ? prev_block_out : nullptr,
++                                              hasPrevInj ? prev_inject : nullptr);
+     } else if (TILING_KEY_IS(9)) {
++        const bool hasPrevBlk = (tilingData.prevCombineFlags & 1u) != 0u && HcValidGm(prev_block_out);
++        const bool hasPrevInj = hasPrevBlk && (tilingData.prevCombineFlags & 2u) != 0u && HcValidGm(prev_inject);
+         RunHcForward<Element, 1, false, true>(x, w_down, w_up, w_gate, gamma, mixed, inject, inv_rms, down_pre_act,
+-                                              up_pre_act, userWs, tiling, tilingData);
++                                              up_pre_act, userWs, tiling, tilingData,
++                                              hasPrevBlk ? prev_block_out : nullptr,
++                                              hasPrevInj ? prev_inject : nullptr);
+     } else if (TILING_KEY_IS(4) || TILING_KEY_IS(14)) {
++        GM_ADDR pBlk = ((tilingData.pad1 & 1u) != 0u && HcValidGm(prev_block_out)) ? prev_block_out : nullptr;
++        GM_ADDR pInj = (pBlk != nullptr && (tilingData.pad1 & 2u) != 0u && HcValidGm(prev_inject)) ? prev_inject : nullptr;
+         Catlass::Gemm::Kernel::SmallModelA1B4::HcSmallFusedFast<Element>(x, w_down, w_up, w_gate, gamma, mixed, inject,
+-                                                                         nullptr, nullptr, nullptr, userWs, tilingData);
++                                                                         nullptr, nullptr, nullptr, userWs, tilingData,
++                                                                         pBlk, pInj);
+     } else if (TILING_KEY_IS(20) || TILING_KEY_IS(21) || TILING_KEY_IS(17)) {
+         Catlass::Gemm::Kernel::SmallModelA1B4::HcSmallFusedFast<Element, true>(
+             x, w_down, w_up, w_gate, gamma, mixed, inject, inv_rms, down_pre_act, up_pre_act, userWs, tilingData);
+@@ -209,8 +228,11 @@ extern "C" __global__ __aicore__ void text_gated_residual(GM_ADDR x, GM_ADDR w_d
+         const bool cache = tilingData.needBackward == 1u && HcValidGm(inv_rms) && HcValidGm(down_pre_act);
+         if (Catlass::Gemm::Kernel::SmallModelA1B4::HcUseC1A1B4(tilingData, cache ? down_pre_act : nullptr,
+                                                                cache && HcValidGm(up_pre_act) ? up_pre_act : nullptr)) {
++            GM_ADDR pBlk = ((tilingData.pad1 & 1u) != 0u && HcValidGm(prev_block_out)) ? prev_block_out : nullptr;
++            GM_ADDR pInj = (pBlk != nullptr && (tilingData.pad1 & 2u) != 0u && HcValidGm(prev_inject)) ? prev_inject : nullptr;
+             Catlass::Gemm::Kernel::SmallModelA1B4::HcSmallFused<Element>(x, w_down, w_up, w_gate, gamma, mixed, inject,
+-                                                                         nullptr, nullptr, nullptr, userWs, tilingData);
++                                                                         nullptr, nullptr, nullptr, userWs, tilingData,
++                                                                         pBlk, pInj);
+         } else {
+             Catlass::Gemm::Kernel::HcSmallFused<Element>(x, w_down, w_up, w_gate, gamma, mixed, inject,
+                                                          cache ? inv_rms : nullptr, cache ? down_pre_act : nullptr,
+diff --git a/mhc/text_gated_residual/torch_extension/csrc/text_gated_residual.cpp b/mhc/text_gated_residual/torch_extension/csrc/text_gated_residual.cpp
+index d5e7c41..d4f254c 100644
+--- a/mhc/text_gated_residual/torch_extension/csrc/text_gated_residual.cpp
++++ b/mhc/text_gated_residual/torch_extension/csrc/text_gated_residual.cpp
+@@ -43,7 +43,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> T
+ 
+ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> text_gated_residual(
+     const at::Tensor& x, const at::Tensor& w_down, const at::Tensor& w_up, const c10::optional<at::Tensor>& w_gate,
+-    int64_t channels, const c10::optional<at::Tensor>& gamma, double eps, bool need_backward)
++    int64_t channels, const c10::optional<at::Tensor>& gamma, double eps, bool need_backward,
++    const c10::optional<at::Tensor>& prev_block_out, const c10::optional<at::Tensor>& prev_inject)
+ {
+     constexpr int64_t RANK_THREE = 3;
+     TORCH_CHECK(x.dim() == RANK_THREE, "x must be rank-3 [B,S,D], got ", x.dim());
+@@ -88,8 +89,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> text_gate
+         down_opt = down_pre_act_t;
+         up_opt = up_pre_act_t;
+     }
+-    ACLNN_CMD(aclnnTextGatedResidual, x, w_down, w_up, w_gate, gamma, channels, eps, need_backward, mixed, inject_opt,
+-              inv_opt, down_opt, up_opt);
++    if (prev_block_out.has_value()) {
++        ACLNN_CMD(aclnnTextGatedResidualV2, x, w_down, w_up, w_gate, gamma, prev_block_out, prev_inject, channels, eps,
++                  need_backward, mixed, inject_opt, inv_opt, down_opt, up_opt);
++    } else {
++        ACLNN_CMD(aclnnTextGatedResidual, x, w_down, w_up, w_gate, gamma, channels, eps, need_backward, mixed,
++                  inject_opt, inv_opt, down_opt, up_opt);
++    }
+     return std::make_tuple(mixed, inject, inv_rms_t, down_pre_act_t, up_pre_act_t);
+ }
+ 
+diff --git a/mhc/text_gated_residual/torch_extension/text_gated_residual.py b/mhc/text_gated_residual/torch_extension/text_gated_residual.py
+index 0e03b0f..73cd5f4 100644
+--- a/mhc/text_gated_residual/torch_extension/text_gated_residual.py
++++ b/mhc/text_gated_residual/torch_extension/text_gated_residual.py
+@@ -26,9 +26,10 @@ class TextGatedResidualOpBuilder(OpBuilder):
+ 
+     def schema(self) -> str:
+         return (
+-            "text_gated_residual(Tensor x, Tensor w_down, Tensor w_up, *, "
++            "text_gated_residual(Tensor(a!) x, Tensor w_down, Tensor w_up, *, "
+             "Tensor? w_gate=None, int channels=4, Tensor? gamma=None, "
+-            "float eps=1e-6, bool need_backward=False) -> "
++            "float eps=1e-6, bool need_backward=False, "
++            "Tensor? prev_block_out=None, Tensor? prev_inject=None) -> "
+             "(Tensor, Tensor, Tensor, Tensor, Tensor)"
+         )
+ 
+@@ -43,6 +44,8 @@ class TextGatedResidualOpBuilder(OpBuilder):
+             gamma=None,
+             eps=1e-6,
+             need_backward=False,
++            prev_block_out=None,
++            prev_inject=None,
+         ):
+             torch._check(x.dim() == 3)
+             torch._check(channels > 0)
+@@ -85,10 +88,21 @@ def _text_gated_residual(
+     gamma=None,
+     eps=1e-6,
+     need_backward=False,
++    prev_block_out=None,
++    prev_inject=None,
+ ):
+     op_module = text_gated_residual_op_builder.load()
+     return op_module.text_gated_residual(
+-        x, w_down, w_up, w_gate, channels, gamma, eps, need_backward
++        x,
++        w_down,
++        w_up,
++        w_gate,
++        channels,
++        gamma,
++        eps,
++        need_backward,
++        prev_block_out,
++        prev_inject,
+     )
+ 
+ 

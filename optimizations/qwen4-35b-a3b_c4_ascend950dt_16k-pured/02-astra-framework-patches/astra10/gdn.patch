@@ -1,0 +1,53 @@
+diff --git a/vllm_ascend/ops/tilelang/gdn_recoverssm/pad_rows.py b/vllm_ascend/ops/tilelang/gdn_recoverssm/pad_rows.py
+new file mode 100644
+index 0000000..7d5ff21
+--- /dev/null
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm/pad_rows.py
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: Apache-2.0
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _pad(out, offsets, ids, pages, N: tl.constexpr, T: tl.constexpr, WIDTH: tl.constexpr):
++    r = tl.program_id(0)
++    start = tl.load(offsets + r)
++    end = tl.load(offsets + r + 1)
++    page = tl.load(ids + r)
++    # Leading/trailing padding and inactive spans are the complement of
++    # Verify's writes. Read replay metadata on device, including empty spans.
++    if (page <= 0) | (page >= pages):
++        for t in range(start, end):
++            tl.store(out + t * WIDTH + tl.arange(0, WIDTH), 0.0)
++    if r == 0:
++        for t in range(0, start):
++            tl.store(out + t * WIDTH + tl.arange(0, WIDTH), 0.0)
++    if r == N - 1:
++        for t in range(end, T):
++            tl.store(out + t * WIDTH + tl.arange(0, WIDTH), 0.0)
++
++
++def zero_inactive(out, offsets, ids, pages):
++    n = ids.numel()
++    _pad[(n,)](out, offsets, ids, pages, n, out.shape[1], out.shape[2] * out.shape[3], num_warps=1)
+diff --git a/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py b/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
+index f48b046..ea4092c 100644
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
+@@ -875,7 +875,15 @@ def prepare(
+     if out is None:
+         # Captured allocations can include inactive token rows. The kernel
+         # writes active spans only, so define padding in newly allocated output.
+-        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
++        if (_n1_os.getenv("A10_GDN") == "1" and v.device.type == "npu"
++                and (tokens, hv, spec_query_len, state_indices.numel()) == (336, 32, 3, 112)
++                and query_start_loc.device == state_indices.device == v.device
++                and query_start_loc.is_contiguous() and state_indices.is_contiguous()):
++            from .pad_rows import zero_inactive
++            out = torch.empty_like(v, memory_format=torch.contiguous_format)
++            zero_inactive(out, query_start_loc, state_indices, pages)
++        else:
++            out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+     if out.shape != v.shape or out.dtype != v.dtype:
+         raise ValueError("invalid output buffer")
+     args = (

@@ -1,0 +1,70 @@
+--- a/vllm_ascend/models/qwen4_exp/hc_fused.py
++++ b/vllm_ascend/models/qwen4_exp/hc_fused.py
+@@ -321,6 +321,67 @@
+             else:
+                 combined, normalized = _hc_combine_final_norm(*combine_args)
+             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
++        # W1-B: Fuse prev_block_output/prev_injection into TextGatedResidual SmallModelA1B4 V0
++        # on smallN=1 decode shapes (D=8192/R=256/H=2048 or D=10240/R=320/H=2560), eliminating
++        # _hc_combine_final_rowpair_kernel completely.
++        m_rows = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
++        h_dim = self.hyper_hidden_size // self.hc_count if self.hc_count > 0 else 0
++        if (
++            self.use_combine
++            and hidden_states.ndim == 2
++            and hidden_states.is_contiguous()
++            and hidden_states.dtype == torch.bfloat16
++            and 1 <= m_rows <= 512
++            and hidden_states.shape[1] == self.hyper_hidden_size
++            and self.hc_count == 4
++            and (
++                (self.hyper_hidden_size == 8192 and self.config.hc_lowrank == 256)
++                or (self.hyper_hidden_size == 10240 and self.config.hc_lowrank == 320)
++            )
++            and prev_block_output.dtype == hidden_states.dtype
++            and prev_block_output.shape[0] == m_rows
++            and prev_block_output.numel() == m_rows * h_dim
++            and (
++                prev_injection is None
++                or (prev_injection.shape[0] == m_rows and prev_injection.numel() == m_rows * self.hc_count)
++            )
++            and self._textgr_gamma is not None
++            and self._textgr_gamma.ndim == 1
++            and self._textgr_gamma.numel() == self.hyper_hidden_size
++        ):
++            down = self.input_mix_weight_down_block_inject
++            merged = down.weight.detach()
++            w_down = merged[: self.config.hc_lowrank]
++            w_gate = merged[self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count]
++            w_up = self.input_mix_weight_up.weight.detach()
++            if (
++                w_down.shape == (self.config.hc_lowrank, self.hyper_hidden_size)
++                and w_up.shape == (self.hyper_hidden_size, self.config.hc_lowrank)
++                and w_gate.shape == (self.hc_count, self.hyper_hidden_size)
++                and w_down.dtype == hidden_states.dtype
++                and w_up.dtype == hidden_states.dtype
++                and w_gate.dtype == hidden_states.dtype
++            ):
++                p_blk = prev_block_output.contiguous().view(1, m_rows, h_dim)
++                if prev_injection is not None:
++                    p_inj = prev_injection.to(dtype=hidden_states.dtype).contiguous().view(1, m_rows, self.hc_count)
++                else:
++                    p_inj = None
++                outputs = torch.ops.cann_ops_transformer.text_gated_residual(
++                    hidden_states.unsqueeze(0),
++                    w_down.contiguous(),
++                    w_up.contiguous(),
++                    w_gate=w_gate.contiguous(),
++                    channels=self.hc_count,
++                    gamma=self._textgr_gamma,
++                    eps=self.config.rms_norm_eps,
++                    need_backward=False,
++                    prev_block_out=p_blk,
++                    prev_inject=p_inj,
++                )
++                mixed = outputs[0]
++                injection = outputs[1].squeeze(0)
++                return hidden_states, mixed.squeeze(0), injection
+         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
+         return self.mix(hidden_states)
+ 

@@ -1,0 +1,623 @@
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
+@@ -14,6 +14,7 @@
+ 
+ from . import (
+     DEFAULT_CUBE_BLOCKS,
++    DMA_SLOTS,
+     HEAD_DIM,
+     MAX_GQA_RATIO,
+     MAX_WINDOW,
+@@ -43,6 +44,8 @@
+ _VECTOR_THREADS = 256
+ _VALUE_ROWS_PER_SID = HEAD_DIM // _SUBCORES
+ _BF16_ALIGNMENT = 32 // 2  # 32 bytes, expressed in BF16 elements.
++_FP32_ALIGNMENT = 32 // 4  # 32 bytes, expressed in FP32 elements.
++_REPLAY_UB_STRIDE = (REPLAY_DIM + _FP32_ALIGNMENT - 1) // _FP32_ALIGNMENT * _FP32_ALIGNMENT
+ 
+ 
+ @dataclass(frozen=True)
+@@ -78,9 +81,61 @@
+     import tilelang.ascend.language as T
+     from tilelang.ascend.language.kernel import get_thread_binding
+ 
+-    @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
++    @T.macro
++    def prefetch_cube_slot(
++        S, K, Q, Off, PageIds, state_l1, probes_l1, task, total_tasks, nt, pages, hk, ratio, height, L,
++        ss_strides, off_strides, ids_strides, flag_id,
++    ):
++        a = task < total_tasks
++        st = T.min(task, T.max(total_tasks - 1, 0))
++        r = st // hk
++        h = st % hk
++        rp = T.cast(PageIds[r * ids_strides[0]], "int64")
++        p = T.cast(T.if_then_else(a and rp > 0 and rp < pages, rp, T.int64(0)), "int32")
++        b = p * (ss_strides[0] // HEAD_DIM) + h * ratio * HEAD_DIM
++        T.copy(S[b : b + height, 0:HEAD_DIM], state_l1)
++        s0 = T.cast(Off[r * off_strides[0]], "int64")
++        s1 = T.cast(Off[(r + 1) * off_strides[0]], "int64")
++        vs = a and s0 >= 0 and s0 <= s1 and s1 <= nt and s1 - s0 <= L
++        bg = T.if_then_else(vs, s0, T.int64(0))
++        ed = T.if_then_else(vs, s1, T.int64(0))
++        if a and bg == r * L and r * L + L <= nt:
++            T.copy(K[r * L : r * L + L, h, 0:HEAD_DIM], probes_l1[0:L, 0:HEAD_DIM])
++            T.copy(Q[r * L : r * L + L, h, 0:HEAD_DIM], probes_l1[_PROBE_CAPACITY : _PROBE_CAPACITY + L, 0:HEAD_DIM])
++        elif bg + L <= nt:
++            T.copy(K[bg : bg + L, h, 0:HEAD_DIM], probes_l1[0:L, 0:HEAD_DIM])
++            T.copy(Q[bg : bg + L, h, 0:HEAD_DIM], probes_l1[_PROBE_CAPACITY : _PROBE_CAPACITY + L, 0:HEAD_DIM])
++        else:
++            for pos in T.unroll(L):
++                vr = T.if_then_else(bg + pos < ed, bg + pos, 0)
++                T.copy(K[vr, h, 0:HEAD_DIM], probes_l1[pos, 0:HEAD_DIM])
++                T.copy(Q[vr, h, 0:HEAD_DIM], probes_l1[_PROBE_CAPACITY + pos, 0:HEAD_DIM])
++        T.ascend_set_flag("MTE2_MTE1", flag_id)
++
++    @tilelang.jit(
++        target="ascend",
++        execution_backend="tvm_ffi",
++        pass_configs={"tl.enable_auto_schedule": False},
++    )
+     def gdn_recoverssm_verify_chunked(
+-        A, G, B, Bias, Q, K, V, S, R, Off, PageIds, Out, rows: T.int32, pages: T.int32, *, key: ChunkedVerifyKey
++        A,
++        G,
++        B,
++        Bias,
++        Q,
++        K,
++        V,
++        S,
++        R,
++        Off,
++        PageIds,
++        Out,
++        ProjWs,
++        GramWs,
++        rows: T.int32,
++        pages: T.int32,
++        *,
++        key: ChunkedVerifyKey,
+     ):
+         hk = key.hk
+         hv = key.hv
+@@ -116,140 +171,224 @@
+         Off: T.Tensor((noff,), key.off_dtype)  # type: ignore[no-redef]
+         PageIds: T.Tensor((nids,), key.ids_dtype)  # type: ignore[no-redef]
+         Out: T.Tensor((nout,), "bfloat16")  # type: ignore[no-redef]
++        ProjWs: T.Tensor((blocks, DMA_SLOTS, _PROBE_ROWS, height), "float32")  # type: ignore[no-redef]
++        GramWs: T.Tensor((blocks, DMA_SLOTS, _PROBE_ROWS, _PROBE_ROWS), "float32")  # type: ignore[no-redef]
+         total_tasks = rows * hk
+         waves = (total_tasks + blocks - 1) // blocks
+-        with T.MixedKernel(blocks, sids=_SUBCORES) as (block, sid):
+-            for wave in T.serial(waves):
+-                task = wave * blocks + block
+-                active_task = task < total_tasks
+-                safe_task = T.min(task, T.max(total_tasks - 1, 0))
+-                row = safe_task // hk
+-                head = safe_task % hk
+-                raw_page = T.cast(PageIds[row * ids_strides[0]], "int64")
+-                page = T.cast(
+-                    T.if_then_else(active_task and raw_page > 0 and raw_page < pages, raw_page, T.int64(0)), "int32"
+-                )
+-                base = page * (ss_strides[0] // HEAD_DIM) + head * ratio * HEAD_DIM
+-                state_l1 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
+-                probes_l1 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
+-                gram_l0c = T.alloc_l0c((_PROBE_ROWS, _PROBE_ROWS), "float32")
+-                projection_l0c = T.alloc_l0c((_PROBE_ROWS, height), "float32")
+-                projection_ub = T.alloc_shared((_PROBE_STRIDE, height), "float32")
+-                gram_ub = T.alloc_shared((_PROBE_STRIDE, _PROBE_ROWS), "float32")
+-                decay_ub = T.alloc_shared((ratio * L,), "float32")
+-                beta_ub = T.alloc_shared((ratio * L,), "float32")
+-                key_inv_norm_ub = T.alloc_shared((L,), "float32")
+-                query_inv_norm_ub = T.alloc_shared((L,), "float32")
+-                # Captured buffers and tail blocks beyond total_tasks clamp to
+-                # read-only page 0 and empty [0, 0) token ranges so cross-core
+-                # dual_copy remains uniform while tail blocks write no outputs.
+-                start = T.cast(Off[row * off_strides[0]], "int64")
+-                stop = T.cast(Off[(row + 1) * off_strides[0]], "int64")
+-                valid_span = active_task and start >= 0 and start <= stop and stop <= nt and stop - start <= L
+-                begin = T.if_then_else(valid_span, start, T.int64(0))
+-                end = T.if_then_else(valid_span, stop, T.int64(0))
+-                if active_task and begin == row * L and row * L + L <= nt:
+-                    for copy in T.unroll(_SUBCORES):
+-                        T.copy(
+-                            K[row * L : row * L + L, head, 0:HEAD_DIM],
+-                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+-                        )
+-                        T.copy(
+-                            Q[row * L : row * L + L, head, 0:HEAD_DIM],
+-                            probes_l1[
+-                                copy * _PROBE_STRIDE + _PROBE_CAPACITY : copy * _PROBE_STRIDE + _PROBE_CAPACITY + L,
+-                                0:HEAD_DIM,
+-                            ],
+-                        )
+-                elif begin + L <= nt:
+-                    for copy in T.unroll(_SUBCORES):
+-                        T.copy(
+-                            K[begin : begin + L, head, 0:HEAD_DIM],
+-                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+-                        )
+-                        T.copy(
+-                            Q[begin : begin + L, head, 0:HEAD_DIM],
+-                            probes_l1[
+-                                copy * _PROBE_STRIDE + _PROBE_CAPACITY : copy * _PROBE_STRIDE + _PROBE_CAPACITY + L,
+-                                0:HEAD_DIM,
+-                            ],
+-                        )
+-                else:
+-                    for copy in T.unroll(_SUBCORES):
+-                        for pos in T.unroll(L):
+-                            valid_row = T.if_then_else(begin + pos < end, begin + pos, 0)
+-                            T.copy(K[valid_row, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+-                            T.copy(
+-                                Q[valid_row, head, 0:HEAD_DIM],
+-                                probes_l1[copy * _PROBE_STRIDE + _PROBE_CAPACITY + pos, 0:HEAD_DIM],
+-                            )
+-                # Cube consumes a full 16-row tile. The unused lanes do not
+-                # participate in the recurrence or generate replay records.
+-                if L < _PROBE_CAPACITY:
+-                    for copy in T.unroll(_SUBCORES):
+-                        for pos in T.unroll(L, _PROBE_CAPACITY):
+-                            T.copy(K[0, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+-                            T.copy(
+-                                Q[0, head, 0:HEAD_DIM],
+-                                probes_l1[copy * _PROBE_STRIDE + _PROBE_CAPACITY + pos, 0:HEAD_DIM],
+-                            )
+-                T.copy(S[base : base + height, 0:HEAD_DIM], state_l1)
+-                # Each AIV gets a copy of the K/Q rows projected onto the initial state.
+-                T.gemm(probes_l1, state_l1, projection_l0c, transpose_B=True, clear_accum=True)
+-                T.dual_copy(projection_l0c, projection_ub)
+-                # Gram entries [j, t] and [j, _PROBE_CAPACITY + t] give K_j dot K_t and K_j dot Q_t.
+-                T.gemm(probes_l1, probes_l1, gram_l0c, transpose_B=True, clear_accum=True)
+-                T.dual_copy(gram_l0c, gram_ub)
++        head_split = (ratio % _SUBCORES) == 0
++        heads_per_sid = ratio // _SUBCORES if head_split else ratio
++        sub_height = heads_per_sid * HEAD_DIM if head_split else height
++        vector_threads = heads_per_sid * HEAD_DIM if head_split else ratio * _VALUE_ROWS_PER_SID
++        use_block_v = (
++            vs_strides[2] == 1
++            and vs_strides[0] % _BF16_ALIGNMENT == 0
++            and vs_strides[1] % _BF16_ALIGNMENT == 0
++        )
++        use_block_out = (
++            out_strides[2] == 1
++            and out_strides[0] % _BF16_ALIGNMENT == 0
++            and out_strides[1] % _BF16_ALIGNMENT == 0
++        )
++        use_block_r = head_split and rs_strides[3] == 1
+ 
+-                with T.SimtVF(threads=_VECTOR_THREADS):
+-                    tid = get_thread_binding(0)
+-                    gate_page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
+-                    # Gate and normalization coefficients are independent of V.
+-                    # Produce them once in this same VF, then share across all
+-                    # 64 value rows of a head without another kernel or launch.
+-                    if tid < ratio * L:
+-                        gate_head = head * ratio + tid // L
+-                        pos = tid % L
+-                        token = begin + pos
+-                        gate_decay = T.alloc_var("float32", init=1.0)
+-                        gate_beta = T.alloc_var("float32", init=0.0)
+-                        if token < end and gate_page > 0 and gate_page < pages:
+-                            gate_input = T.cast(
+-                                G[token * ga_strides[0] + gate_head * ga_strides[1]], "float32"
+-                            ) + T.cast(Bias[gate_head * bias_strides[0]], "float32")
+-                            scaled_input = gate_input * sp_beta
+-                            softplus = T.if_then_else(
+-                                scaled_input > threshold,
+-                                gate_input,
+-                                (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
++        with T.Kernel(blocks) as block:
++            state_l1_0 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
++            state_l1_1 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
++            probes_l1_0 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
++            probes_l1_1 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
++            proj_l0c_0 = T.alloc_l0c((_PROBE_ROWS, height), "float32")
++            proj_l0c_1 = T.alloc_l0c((_PROBE_ROWS, height), "float32")
++            gram_l0c_0 = T.alloc_l0c((_PROBE_ROWS, _PROBE_ROWS), "float32")
++            gram_l0c_1 = T.alloc_l0c((_PROBE_ROWS, _PROBE_ROWS), "float32")
++            projection_ub = T.alloc_shared((DMA_SLOTS, _PROBE_STRIDE, sub_height), "float32")
++            gram_ub = T.alloc_shared((DMA_SLOTS, _PROBE_STRIDE, _PROBE_ROWS), "float32")
++            decay_ub = T.alloc_shared((DMA_SLOTS, heads_per_sid * L), "float32")
++            beta_ub = T.alloc_shared((DMA_SLOTS, heads_per_sid * L), "float32")
++            key_inv_norm_ub = T.alloc_shared((DMA_SLOTS, L), "float32")
++            query_inv_norm_ub = T.alloc_shared((DMA_SLOTS, L), "float32")
++            v_width = HEAD_DIM if head_split else _VALUE_ROWS_PER_SID
++            v_ub = T.alloc_shared((DMA_SLOTS, L * heads_per_sid, v_width), "bfloat16")
++            k_ub = T.alloc_shared((DMA_SLOTS, L, v_width), "bfloat16")
++            out_ub = T.alloc_shared((DMA_SLOTS, L * heads_per_sid, v_width), "bfloat16")
++            replay_ub = T.alloc_shared((DMA_SLOTS, heads_per_sid * L, _REPLAY_UB_STRIDE), "float32")
++
++            with T.Cube():
++                T.ascend_set_flag("FIX_M", 0)
++                T.ascend_set_flag("FIX_M", 1)
++                # Prologue: prefetch BOTH state_l1 and probes_l1 for wave 0 and wave 1.
++                if waves > 0:
++                    prefetch_cube_slot(
++                        S, K, Q, Off, PageIds, state_l1_0, probes_l1_0, block, total_tasks, nt, pages,
++                        hk, ratio, height, L, ss_strides, off_strides, ids_strides, 0,
++                    )
++                if waves > 1:
++                    prefetch_cube_slot(
++                        S, K, Q, Off, PageIds, state_l1_1, probes_l1_1, blocks + block, total_tasks, nt, pages,
++                        hk, ratio, height, L, ss_strides, off_strides, ids_strides, 1,
++                    )
++
++                for wave in T.serial(waves):
++                    slot = wave % DMA_SLOTS
++                    if slot == 0:
++                        T.ascend_wait_flag("MTE2_MTE1", 0)
++                        T.ascend_wait_flag("FIX_M", 0)
++                        T.gemm(probes_l1_0, state_l1_0, proj_l0c_0, transpose_B=True, clear_accum=True)
++                        T.ascend_set_flag("M_FIX", 0)
++                        T.gemm(probes_l1_0, probes_l1_0, gram_l0c_0, transpose_B=True, clear_accum=True)
++                        T.ascend_set_flag("MTE1_MTE2", 0)
++                        T.ascend_set_flag("M_FIX", 2)
++                        T.ascend_wait_flag("MTE1_MTE2", 0)
++                        if wave + 2 < waves:
++                            prefetch_cube_slot(
++                                S, K, Q, Off, PageIds, state_l1_0, probes_l1_0, (wave + 2) * blocks + block,
++                                total_tasks, nt, pages, hk, ratio, height, L, ss_strides, off_strides, ids_strides, 0,
+                             )
+-                            gate_decay = T.exp(-T.exp(T.cast(A[gate_head * al_strides[0]], "float32")) * softplus)
+-                            gate_beta = 1.0 / (
+-                                1.0 + T.exp(-T.cast(B[token * gb_strides[0] + gate_head * gb_strides[1]], "float32"))
++                        if wave >= 2:
++                            T.ascend_cross_core_wait_flag(2, "PIPE_FIX", 0)
++                        T.ascend_wait_flag("M_FIX", 0)
++                        T.copy(proj_l0c_0, ProjWs[block, 0, 0:_PROBE_ROWS, 0:height])
++                        T.ascend_wait_flag("M_FIX", 2)
++                        T.copy(gram_l0c_0, GramWs[block, 0, 0:_PROBE_ROWS, 0:_PROBE_ROWS])
++                        T.ascend_set_flag("FIX_M", 0)
++                        T.ascend_cross_core_set_flag(2, "PIPE_FIX", 2)
++                    else:
++                        T.ascend_wait_flag("MTE2_MTE1", 1)
++                        T.ascend_wait_flag("FIX_M", 1)
++                        T.gemm(probes_l1_1, state_l1_1, proj_l0c_1, transpose_B=True, clear_accum=True)
++                        T.ascend_set_flag("M_FIX", 1)
++                        T.gemm(probes_l1_1, probes_l1_1, gram_l0c_1, transpose_B=True, clear_accum=True)
++                        T.ascend_set_flag("MTE1_MTE2", 1)
++                        T.ascend_set_flag("M_FIX", 3)
++                        T.ascend_wait_flag("MTE1_MTE2", 1)
++                        if wave + 2 < waves:
++                            prefetch_cube_slot(
++                                S, K, Q, Off, PageIds, state_l1_1, probes_l1_1, (wave + 2) * blocks + block,
++                                total_tasks, nt, pages, hk, ratio, height, L, ss_strides, off_strides, ids_strides, 1,
+                             )
+-                        # Exactly one shared-memory write per producer and
+-                        # buffer; initialize registers rather than writing a
+-                        # default and overwriting it in a divergent branch.
+-                        decay_ub[tid] = gate_decay
+-                        beta_ub[tid] = gate_beta
+-                    if tid < L:
+-                        key_inv_norm = T.alloc_var("float32", init=1.0)
+-                        query_inv_norm = T.alloc_var("float32", init=1.0)
+-                        if begin + tid < end and gate_page > 0 and gate_page < pages:
+-                            key_inv_norm = T.rsqrt(gram_ub[tid, tid] + _NORM_EPS) if normalize else 1.0
+-                            query_inv_norm = (
+-                                T.rsqrt(gram_ub[_PROBE_CAPACITY + tid, _PROBE_CAPACITY + tid] + _NORM_EPS)
+-                                if normalize
+-                                else 1.0
+-                            )
+-                        key_inv_norm_ub[tid] = key_inv_norm
+-                        query_inv_norm_ub[tid] = query_inv_norm
+-                    # All threads, including padded value lanes, participate.
+-                    T.evaluate(T.tvm_storage_sync("shared"))
+-                    if tid < ratio * _VALUE_ROWS_PER_SID:
+-                        h = head * ratio + tid // _VALUE_ROWS_PER_SID
+-                        v = sid * _VALUE_ROWS_PER_SID + tid % _VALUE_ROWS_PER_SID
+-                        page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
++                        if wave >= 2:
++                            T.ascend_cross_core_wait_flag(2, "PIPE_FIX", 1)
++                        T.ascend_wait_flag("M_FIX", 1)
++                        T.copy(proj_l0c_1, ProjWs[block, 1, 0:_PROBE_ROWS, 0:height])
++                        T.ascend_wait_flag("M_FIX", 3)
++                        T.copy(gram_l0c_1, GramWs[block, 1, 0:_PROBE_ROWS, 0:_PROBE_ROWS])
++                        T.ascend_set_flag("FIX_M", 1)
++                        T.ascend_cross_core_set_flag(2, "PIPE_FIX", 3)
++
++                if waves > 0:
++                    T.ascend_cross_core_wait_flag(2, "PIPE_FIX", 0)
++                if waves > 1:
++                    T.ascend_cross_core_wait_flag(2, "PIPE_FIX", 1)
++                T.ascend_wait_flag("FIX_M", 0)
++                T.ascend_wait_flag("FIX_M", 1)
++
++            with T.Vector(_SUBCORES) as sid:
++                for slot in T.unroll(DMA_SLOTS):
++                    T.ascend_set_flag("MTE3_V", slot)
++                    T.ascend_set_flag("V_MTE2", slot)
++                v_base = 0 if head_split else sid * _VALUE_ROWS_PER_SID
++                h_offset = sid * heads_per_sid if head_split else 0
++                proj_col0 = h_offset * HEAD_DIM
++                for wave in T.serial(waves):
++                    slot = wave % DMA_SLOTS
++                    task = wave * blocks + block
++                    active_task = task < total_tasks
++                    safe_task = T.min(task, T.max(total_tasks - 1, 0))
++                    row = safe_task // hk
++                    head = safe_task % hk
++                    raw_page = T.cast(PageIds[row * ids_strides[0]], "int64")
++                    valid_page = active_task and raw_page > 0 and raw_page < pages
++                    start = T.cast(Off[row * off_strides[0]], "int64")
++                    stop = T.cast(Off[(row + 1) * off_strides[0]], "int64")
++                    valid_span = active_task and start >= 0 and start <= stop and stop <= nt and stop - start <= L
++                    begin = T.if_then_else(valid_span, start, T.int64(0))
++                    end = T.if_then_else(valid_span, stop, T.int64(0))
++
++                    T.ascend_wait_flag("V_MTE2", slot)
++                    if slot == 0:
++                        T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 2)
++                    else:
++                        T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 3)
++                    T.copy(
++                        ProjWs[block, slot, 0:_PROBE_STRIDE, proj_col0 : proj_col0 + sub_height],
++                        projection_ub[slot, :, :],
++                    )
++                    T.copy(GramWs[block, slot, 0:_PROBE_STRIDE, 0:_PROBE_ROWS], gram_ub[slot, :, :])
++                    if slot == 0:
++                        T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 0)
++                    else:
++                        T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 1)
++
++                    if use_block_v and active_task:
++                        for pos in T.serial(L):
++                            if begin + pos < end:
++                                token = begin + pos
++                                for r in T.serial(heads_per_sid):
++                                    v_off = (
++                                        token * vs_strides[0]
++                                        + (head * ratio + h_offset + r) * vs_strides[1]
++                                        + v_base
++                                    )
++                                    T.copy(V[v_off : v_off + v_width], v_ub[slot, pos * heads_per_sid + r, 0:v_width])
++                    if valid_page:
++                        for pos in T.serial(L):
++                            if begin + pos < end:
++                                token = begin + pos
++                                T.copy(
++                                    K[token, head, v_base : v_base + v_width],
++                                    k_ub[slot, pos, 0:v_width],
++                                )
++                    T.ascend_set_flag("MTE2_V", slot)
++                    T.ascend_wait_flag("MTE2_V", slot)
++                    T.ascend_wait_flag("MTE3_V", slot)
++
++                    with T.SimtVF(threads=vector_threads):
++                        tid = get_thread_binding(0)
++                        gate_page = T.if_then_else(
++                            active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
++                        )
++                        if tid < heads_per_sid * L:
++                            gate_head = head * ratio + h_offset + tid // L
++                            pos = tid % L
++                            token = begin + pos
++                            gate_decay = T.alloc_var("float32", init=1.0)
++                            gate_beta = T.alloc_var("float32", init=0.0)
++                            if token < end and gate_page > 0 and gate_page < pages:
++                                gate_input = T.cast(
++                                    G[token * ga_strides[0] + gate_head * ga_strides[1]], "float32"
++                                ) + T.cast(Bias[gate_head * bias_strides[0]], "float32")
++                                scaled_input = gate_input * sp_beta
++                                softplus = T.if_then_else(
++                                    scaled_input > threshold,
++                                    gate_input,
++                                    (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
++                                )
++                                gate_decay = T.exp(-T.exp(T.cast(A[gate_head * al_strides[0]], "float32")) * softplus)
++                                gate_beta = 1.0 / (
++                                    1.0
++                                    + T.exp(-T.cast(B[token * gb_strides[0] + gate_head * gb_strides[1]], "float32"))
++                                )
++                            decay_ub[slot, tid] = gate_decay
++                            beta_ub[slot, tid] = gate_beta
++                        if tid < L:
++                            key_inv_norm = T.alloc_var("float32", init=1.0)
++                            query_inv_norm = T.alloc_var("float32", init=1.0)
++                            if begin + tid < end and gate_page > 0 and gate_page < pages:
++                                key_inv_norm = T.rsqrt(gram_ub[slot, tid, tid] + _NORM_EPS) if normalize else 1.0
++                                query_inv_norm = (
++                                    T.rsqrt(gram_ub[slot, _PROBE_CAPACITY + tid, _PROBE_CAPACITY + tid] + _NORM_EPS)
++                                    if normalize
++                                    else 1.0
++                                )
++                            key_inv_norm_ub[slot, tid] = key_inv_norm
++                            query_inv_norm_ub[slot, tid] = query_inv_norm
++                        T.evaluate(T.tvm_storage_sync("shared"))
++                        r_local = tid // v_width
++                        v_local = tid % v_width
++                        h = head * ratio + h_offset + r_local
++                        v = v_base + v_local
++                        page_i64 = T.if_then_else(
++                            active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
++                        )
+                         update_weights = T.alloc_local((L,), "float32")
+                         for z0 in T.unroll(L):
+                             update_weights[z0] = 0.0
+@@ -258,56 +397,105 @@
+                         for t in T.unroll(L):
+                             if begin + t < end:
+                                 token = begin + t
+-                                if page > 0 and page < pages:
+-                                    decay = decay_ub[(h % ratio) * L + t]
+-                                    beta = beta_ub[(h % ratio) * L + t]
++                                if page_i64 > 0 and page_i64 < pages:
++                                    decay = decay_ub[slot, r_local * L + t]
++                                    beta = beta_ub[slot, r_local * L + t]
+                                     cumulative_decay = cumulative_decay * decay
+-                                    key_inv_norms[t] = key_inv_norm_ub[t]
+-                                    step_query_inv_norm = query_inv_norm_ub[t]
++                                    key_inv_norms[t] = key_inv_norm_ub[slot, t]
++                                    step_query_inv_norm = query_inv_norm_ub[slot, t]
+                                     prediction = T.alloc_var(
+                                         "float32",
+-                                        init=cumulative_decay * projection_ub[t, (h % ratio) * REPLAY_KEY_OFFSET + v],
++                                        init=cumulative_decay
++                                        * projection_ub[slot, t, r_local * REPLAY_KEY_OFFSET + v],
+                                     )
+                                     output = T.alloc_var(
+                                         "float32",
+                                         init=cumulative_decay
+-                                        * projection_ub[_PROBE_CAPACITY + t, (h % ratio) * REPLAY_KEY_OFFSET + v],
++                                        * projection_ub[slot, _PROBE_CAPACITY + t, r_local * REPLAY_KEY_OFFSET + v],
+                                     )
+                                     for j in T.unroll(t):
+                                         update_weights[j] = update_weights[j] * decay
+-                                        prediction = prediction + update_weights[j] * gram_ub[j, t]
+-                                        output = output + update_weights[j] * gram_ub[j, _PROBE_CAPACITY + t]
+-                                    correction = (
+-                                        T.cast(
++                                        prediction = prediction + update_weights[j] * gram_ub[slot, j, t]
++                                        output = output + update_weights[j] * gram_ub[slot, j, _PROBE_CAPACITY + t]
++                                    v_val = (
++                                        T.cast(v_ub[slot, t * heads_per_sid + r_local, v_local], "float32")
++                                        if use_block_v
++                                        else T.cast(
+                                             V[token * vs_strides[0] + h * vs_strides[1] + v * vs_strides[2]], "float32"
+                                         )
+-                                        - prediction * key_inv_norms[t]
+-                                    ) * beta
++                                    )
++                                    correction = (v_val - prediction * key_inv_norms[t]) * beta
+                                     update_weights[t] = correction * key_inv_norms[t]
+                                     output = (
+-                                        (output + update_weights[t] * gram_ub[t, _PROBE_CAPACITY + t])
++                                        (output + update_weights[t] * gram_ub[slot, t, _PROBE_CAPACITY + t])
+                                         * step_query_inv_norm
+                                         * scale
+                                     )
+-                                    record = page * rs_strides[0] + h * rs_strides[1] + t * rs_strides[2]
+-                                    R[record + v * rs_strides[3]] = correction
+-                                    R[record + (REPLAY_KEY_OFFSET + v) * rs_strides[3]] = (
+-                                        T.cast(
+-                                            K[token, head, v],
+-                                            "float32",
++                                    if use_block_r:
++                                        replay_ub[slot, r_local * L + t, v_local] = correction
++                                        replay_ub[slot, r_local * L + t, REPLAY_KEY_OFFSET + v_local] = (
++                                            T.cast(k_ub[slot, t, v_local], "float32") * key_inv_norms[t]
+                                         )
+-                                        * key_inv_norms[t]
+-                                    )
+-                                    if v == 0:
+-                                        R[record + REPLAY_DECAY_OFFSET * rs_strides[3]] = decay
+-                                    Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = T.cast(
+-                                        output, "bfloat16"
+-                                    )
++                                        if v_local == 0:
++                                            replay_ub[slot, r_local * L + t, REPLAY_DECAY_OFFSET] = decay
++                                    else:
++                                        record = page_i64 * rs_strides[0] + h * rs_strides[1] + t * rs_strides[2]
++                                        R[record + v * rs_strides[3]] = correction
++                                        R[record + (REPLAY_KEY_OFFSET + v) * rs_strides[3]] = (
++                                            T.cast(k_ub[slot, t, v_local], "float32") * key_inv_norms[t]
++                                        )
++                                        if v == 0:
++                                            R[record + REPLAY_DECAY_OFFSET * rs_strides[3]] = decay
++                                    if use_block_out:
++                                        out_ub[slot, t * heads_per_sid + r_local, v_local] = T.cast(output, "bfloat16")
++                                    else:
++                                        Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = (
++                                            T.cast(output, "bfloat16")
++                                        )
+                                 else:
+-                                    Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = T.cast(
+-                                        0.0, "bfloat16"
++                                    if use_block_out:
++                                        out_ub[slot, t * heads_per_sid + r_local, v_local] = T.cast(0.0, "bfloat16")
++                                    else:
++                                        Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = (
++                                            T.cast(0.0, "bfloat16")
++                                        )
++
++                    T.ascend_set_flag("V_MTE2", slot)
++                    T.ascend_set_flag("V_MTE3", slot)
++                    T.ascend_wait_flag("V_MTE3", slot)
++                    if use_block_out and active_task:
++                        for pos in T.serial(L):
++                            if begin + pos < end:
++                                token = begin + pos
++                                for r in T.serial(heads_per_sid):
++                                    out_off = (
++                                        token * out_strides[0]
++                                        + (head * ratio + h_offset + r) * out_strides[1]
++                                        + v_base
+                                     )
++                                    T.copy(
++                                        out_ub[slot, pos * heads_per_sid + r, 0:v_width],
++                                        Out[out_off : out_off + v_width],
++                                    )
++                    if use_block_r and valid_page:
++                        for r in T.serial(heads_per_sid):
++                            for pos in T.serial(L):
++                                if begin + pos < end:
++                                    rec_off = (
++                                        raw_page * rs_strides[0]
++                                        + (head * ratio + h_offset + r) * rs_strides[1]
++                                        + pos * rs_strides[2]
++                                    )
++                                    T.copy(
++                                        replay_ub[slot, r * L + pos, 0:REPLAY_DIM],
++                                        R[rec_off : rec_off + REPLAY_DIM],
++                                    )
++                    T.ascend_set_flag("MTE3_V", slot)
+ 
++                for slot in T.unroll(DMA_SLOTS):
++                    T.ascend_wait_flag("MTE3_V", slot)
++                    T.ascend_wait_flag("V_MTE2", slot)
++
+     return gdn_recoverssm_verify_chunked
+ 
+ 
+@@ -337,6 +525,20 @@
+                 make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.off_dtype), WARMUP_ELEMENTS),
+                 make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.ids_dtype), WARMUP_ELEMENTS),
+                 make_tilelang_warmup_tensor(torch.bfloat16, WARMUP_ELEMENTS),
++                make_tilelang_warmup_tensor(
++                    torch.float32,
++                    compile_key.cube_block_cap,
++                    DMA_SLOTS,
++                    _PROBE_ROWS,
++                    (compile_key.hv // compile_key.hk) * HEAD_DIM,
++                ),
++                make_tilelang_warmup_tensor(
++                    torch.float32,
++                    compile_key.cube_block_cap,
++                    DMA_SLOTS,
++                    _PROBE_ROWS,
++                    _PROBE_ROWS,
++                ),
+             ),
+             "rows": 1,
+             "pages": 2,
+@@ -354,6 +556,14 @@
+     return ChunkedVerifyJitKernel()
+ 
+ 
++@lru_cache(maxsize=DEVICE_CACHE_SIZE * 4)
++def _verify_workspace(device_index: int, blocks: int, height: int) -> tuple[torch.Tensor, torch.Tensor]:
++    device = torch.device(f"npu:{device_index}")
++    proj_ws = torch.empty((blocks, DMA_SLOTS, _PROBE_ROWS, height), device=device, dtype=torch.float32)
++    gram_ws = torch.empty((blocks, DMA_SLOTS, _PROBE_ROWS, _PROBE_ROWS), device=device, dtype=torch.float32)
++    return proj_ws, gram_ws
++
++
+ def prepare(
+     A_log: torch.Tensor,
+     a: torch.Tensor,
+@@ -577,7 +787,13 @@
+         sp_beta,
+         threshold,
+     )
++    proj_ws, gram_ws = _verify_workspace(device_index_for(out), cube_block_cap, (hv // hk) * HEAD_DIM)
+     # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
+     tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))
+-    chunked_kernel(chunked_key, (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:]), rows, pages)
++    chunked_kernel(
++        chunked_key,
++        (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:], proj_ws, gram_ws),
++        rows,
++        pages,
++    )
+     return out

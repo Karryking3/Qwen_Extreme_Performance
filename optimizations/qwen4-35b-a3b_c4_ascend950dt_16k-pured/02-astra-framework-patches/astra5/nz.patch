@@ -1,0 +1,57 @@
+diff --git a/vllm_ascend/d5_nz.py b/vllm_ascend/d5_nz.py
+new file mode 100644
+index 0000000..390b2e4
+--- /dev/null
++++ b/vllm_ascend/d5_nz.py
+@@ -0,0 +1,36 @@
++import os
++import torch
++import torch_npu
++
++
++@torch.no_grad()
++def install(model):
++    wanted = {}
++    if os.getenv("D5_HEAD") == "1":
++        wanted["lm_head"] = (248320,2048)
++    if os.getenv("D5_OUT") == "1":
++        wanted["out_proj"] = (2048,4096)
++    seen = set()
++    for name, layer in model.named_modules():
++        key = name.rsplit(".",1)[-1]
++        if key not in wanted:
++            continue
++        p = getattr(layer,"weight",None)
++        if (p is None or p.shape != wanted[key] or p.dtype != torch.bfloat16
++                or id(p) in seen or not p.is_contiguous()):
++            continue
++        if key == "lm_head" and any(getattr(m,"weight",None) is p and m is not layer for m in model.modules()):
++            raise RuntimeError("shared embedding weight cannot be repacked in place")
++        old = p.detach()
++        nz = torch_npu.npu_format_cast(old,29)
++        if "NZ" not in str(torch_npu.get_npu_format(nz)):
++            raise RuntimeError(name)
++        if os.getenv("D5_CHECK") == "1":
++            restored = torch_npu.npu_format_cast(nz,2)
++            if not torch.equal(restored.cpu().view(torch.uint8),old.cpu().view(torch.uint8)):
++                raise RuntimeError(name)
++            del restored
++        p.data = nz
++        seen.add(id(p))
++        print("D5_NZ", name, tuple(p.shape), torch_npu.get_npu_format(p),flush=True)
++        del old,nz
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index fd12052..d98600a 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -402,6 +402,10 @@ class NPUModelRunner(GPUModelRunner):
+         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+             self._start_dump_data()
+         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
++        import os as d5_os
++        if d5_os.getenv("D5_HEAD") == "1" or d5_os.getenv("D5_OUT") == "1":
++            from vllm_ascend.d5_nz import install as install_nz
++            install_nz(self.model)
+         if HAS_TILELANG:
+             layers = [
+                 layer

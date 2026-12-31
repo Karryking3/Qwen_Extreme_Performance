@@ -1,0 +1,46 @@
+diff --git a/vllm_ascend/d8_nz.py b/vllm_ascend/d8_nz.py
+index b457a41..86eed9b 100644
+--- a/vllm_ascend/d8_nz.py
++++ b/vllm_ascend/d8_nz.py
+@@ -56,3 +56,41 @@ def install(runner, mode):
+             else:
+                 continue
+             print("D5_NZ", i, name, tuple(p.shape), flush=True)
++
++    if os.getenv("A10_DRAFT_LMHEAD_MXFP8") == "1":
++        _install_draft(roots[0], roots[1])
++
++
++def _mx(x):
++    return torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
++
++
++def _install_draft(target, draft):
++    # Qwen4ExpMTP shares the target head, but owns its logits processor.
++    proc = draft.logits_processor
++    head = draft.lm_head
++    if any(m is proc for m in target.modules()) or proc is getattr(target, "logits_processor", None):
++        raise RuntimeError("Refusing shared logits processor")
++    if (not hasattr(proc, "projection_hook") or proc.projection_hook is not None
++            or getattr(head, "projection_hook", None) is not _project
++            or not any(m is head for m in target.modules()) or head.tp_size != 1):
++        raise RuntimeError("Expected #17 shared D5_NZ head and private MTP processor")
++    weight, scale = _mx(head.weight.detach())
++    nz = torch_npu.npu_format_cast(weight.t().contiguous(), 29, customize_dtype=torch.float8_e4m3fn)
++    proc.register_buffer("_a10_w", nz, persistent=False)
++    proc.register_buffer("_a10_s", scale.view(248320, 32, 2).transpose(0, 1).contiguous(), persistent=False)
++
++    def project(layer, x, dtype):
++        if layer is not head:
++            raise RuntimeError("Unexpected MTP head")
++        if x.dtype != torch.bfloat16 or dtype not in (None, torch.bfloat16) or x.ndim != 2 or x.shape[1] != 2048:
++            return _project(layer, x, dtype)
++        q, s = _mx(x.contiguous())
++        return torch_npu.npu_quant_matmul(
++            q, proc._a10_w, proc._a10_s, scale_dtype=torch_npu.float8_e8m0fnu,
++            pertoken_scale=s, pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
++            output_dtype=torch.bfloat16, group_sizes=[1, 1, 32],
++        )
++
++    proc.projection_hook = project
++    print("A10_DRAFT_MXFP8 private MTP processor installed", flush=True)

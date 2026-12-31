@@ -1,0 +1,7 @@
+7/7 patch combinations, syntax, reverse, rate boundary PASS
+A11_DRAFT_QSA mock 512 131
+A11_DRAFT_QSA mock 1024 259
+A10_DRAFT_MXFP8 private MTP processor installed
+A11_DRAFT_MXFP4 private MTP processor installed
+mock target isolation, TopK widths and FP4/8 dispatch PASS; NPU untested
+16 scalar S probe masks and sample values PASS (emulated rounding, block peak 1)

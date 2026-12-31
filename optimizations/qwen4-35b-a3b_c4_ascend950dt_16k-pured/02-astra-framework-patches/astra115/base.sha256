@@ -1,0 +1,3 @@
+3eb6c60100ba9f015fbb548adc9736b67427d3f1af39dd6de9cd69f062507570  vllm_ascend/d8_nz.py
+fce957ea9a3d03d100ace5678a9c9eaf9f7da2535415a7368a91697d9378b482  vllm_ascend/models/qwen4_exp/qsa.py
+df04d22a762c02c06d396337b1bd543832358c221b982fe4d3dfc120b32a22a3  vllm_ascend/ops/tilelang/gdn_recoverssm/n1_gdn_runtime.py

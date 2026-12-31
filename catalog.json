@@ -3,12 +3,12 @@
   "project": "Qwen Extreme Performance Archive",
   "archive_repo": "https://github.com/Karryking3/Qwen_Extreme_Performance",
   "stats": {
-    "total_cases": 2,
+    "total_cases": 3,
     "verified_cases": 2,
     "total_models": 1,
     "total_contributors": 1,
-    "total_techniques": 8,
-    "total_abandoned_records": 6,
+    "total_techniques": 11,
+    "total_abandoned_records": 9,
     "total_upstream_prs": 9,
     "peak_raw_tps": 31100.05
   },
@@ -20,6 +20,14 @@
       "speedup_vs_baseline": 1.8004,
       "accuracy": "GSM8K 5/5 (byte-identical) · 128K NIAH 5/5 · 1P1D PASS",
       "prefix_cache_hits": "0.0 / 0.0"
+    },
+    "qwen4-35b-a3b_c4_ascend950dt_16k-pured": {
+      "kv_type": "W4A4C4 (MXFP4)",
+      "page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md",
+      "achieved_raw_tps": 9573.43,
+      "speedup_vs_baseline": 1.5871,
+      "accuracy": "5/5 byte-exact arithmetic (real sampling) · 448/448 0 failures · real MTP accept rate 85.598%",
+      "prefix_cache_hits": "P-side prefix cache ON (98.44%)"
     },
     "qwen4-35b-a3b_c8_ascend950dt_128k-purep": {
       "kv_type": "W4A8C8 (MXFP8)",
@@ -198,6 +206,87 @@
         }
       ],
       "upstream_prs_count": 9
+    },
+    {
+      "id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "title": "Qwen4-35B-A3B · W4A4C4 (MXFP4) · 16K Pure-D Optimization (RecoverSSM + MTP=2)",
+      "summary": "在 Ascend950DT 1P1D（C=112、16,384->1,024、MTP=2、--use-replayssm）纯 D 场景下，从基线 D0（19.8 ms/tok，T_step=48.31 ms/step）出发，历经 18 个 Champion 里程碑，交付 Block4-Contiguous MXFP4 双 Direct-ELF、GDN Lazy Verify MIX Direct-ELF、MoE FinalizeRouting+SharedGateAdd 融合、TGR v6 4-Channel 流水、12 层 QSA 前端四合一 Direct-ELF、QLIV2 64-state 配对 + SharedExpert 双流重叠、以及 MTP Draft lm_head MXFP8，在固定 71.77% MTP 采信率标尺下将稳态 TPOT 压至 12.5 ms/tok（P99 12.7 ms，T_step=30.439 ms/step，纯核加速 -37.0%，真实采样 5/5 逐字节一致、448/448 零失败，真实采样 MTP 接受率 85.60%）。",
+      "status": "in_progress",
+      "date": "2026-12-30",
+      "authors": [
+        "Karryking3"
+      ],
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "hardware": "Ascend950DT (28 AIC / 56 AIV, 1650 MHz)",
+      "scenario": "16K Pure-D (1P1D, C=112, MTP=2, RecoverSSM)",
+      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md",
+      "repo_path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "environment": {
+        "cann_or_driver": "CANN 9.3.0.P253",
+        "framework": "vLLM + vllm-ascend (RecoverSSM + mxfp_v_scale) + ops-transformer",
+        "base_commits": {
+          "vllm": "rc_1225",
+          "vllm-ascend": "rc_1225_rsi"
+        },
+        "profiler_disabled": true
+      },
+      "metrics": {
+        "benchmark_cmd_profile": "ais_bench 1P1D Pure-D, 16384->1024, c=112, 448 reqs, rr=0, VLLM_ASCEND_FIXED_MTP_ACCEPT_RATE=0.7177",
+        "baseline_label": "D0 (C=112)",
+        "baseline_raw_tps": 7183.43,
+        "target_tps": 11200.0,
+        "achieved_raw_tps": 9573.43,
+        "peak_raw_tps": 9573.43,
+        "speedup_vs_baseline": 1.5871,
+        "slo_summary": "Steady-state TPOT @71.77% MTP: 19.8 -> 12.5 ms/tok (P99 12.7 ms, T_step 48.31 -> 30.439 ms/step, -37.0%)",
+        "accuracy": "5/5 byte-exact arithmetic (real sampling) · 448/448 0 failures · real MTP accept rate 85.598%",
+        "prefix_cache_hits": "P-side prefix cache ON (98.44%)"
+      },
+      "techniques_count": 3,
+      "milestones": [
+        {
+          "label": "D0",
+          "tps": 7183.43,
+          "note": "19.8 ms/tok (T_step 48.31 ms/step, C=112 基线)"
+        },
+        {
+          "label": "Ch#6",
+          "tps": 9040.69,
+          "note": "16.1 ms/tok (T_step 40.11 ms/step, W1+W2+P0-3)"
+        },
+        {
+          "label": "Ch#9",
+          "tps": 9420.75,
+          "note": "14.2 ms/tok (T_step 37.18 ms/step, Route A Sort v1 + GDN N-1 v2.8.1)"
+        },
+        {
+          "label": "Ch#11",
+          "tps": 9573.43,
+          "note": "14.4 ms/tok @71.77% (T_step 35.07 ms/step, 锁标基准 + MoE 尾核 + GDN v3.1)"
+        },
+        {
+          "label": "Ch#13",
+          "tps": 9573.43,
+          "note": "13.9 ms/tok @71.77% (T_step 33.852 ms/step, TGR v5a.1 砸穿 14 ms)"
+        },
+        {
+          "label": "Ch#15",
+          "tps": 9573.43,
+          "note": "13.3 ms/tok @71.77% (T_step 32.387 ms/step, QSA 前端四合一 v2.6 + D5_NZ)"
+        },
+        {
+          "label": "Ch#16",
+          "tps": 9573.43,
+          "note": "12.8 ms/tok @71.77% (T_step 31.173 ms/step, Astra A10 五项全开砸穿 13 ms)"
+        },
+        {
+          "label": "Ch#18",
+          "tps": 9573.43,
+          "note": "12.5 ms/tok @71.77% (P99 12.7 ms, T_step 30.439 ms/step, Draft lm_head MXFP8)"
+        }
+      ],
+      "upstream_prs_count": 0
     }
   ],
   "techniques": [
@@ -248,6 +337,42 @@
       "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_128k-purep/04-wave31-release",
       "summary": "将 82 个 FP4 GMM 权重格式转换前移至模型加载期，消除推理期在线重排开销。",
       "report_page": "./c4.html"
+    },
+    {
+      "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "hardware": "Ascend950DT (28 AIC / 56 AIV, 1650 MHz)",
+      "name": "Direct-ELF 核心算子群 (Block4-Contiguous QSA / GDN N-1 v3.1 / TGR v6 / QSA Frontend 四合一 / MoE Finalize)",
+      "category": "kernel",
+      "gain": "累计净省 >14 ms/step",
+      "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/01-neon-direct-elf-patches",
+      "summary": "涵盖 P+D 联动 Block4-Contiguous MXFP4 双 Direct-ELF、GDN Lazy Verify 纯 AscendC MIX 核、42 层 MoE 尾核融合、TGR v6 4-Channel 流水与 12 层 QSA 前端四合一纯 56-AIV Direct-ELF。",
+      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md"
+    },
+    {
+      "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "hardware": "Ascend950DT (28 AIC / 56 AIV, 1650 MHz)",
+      "name": "框架与调度优化群 (固定 71.77% 标尺 / A10 五项组合 / Draft lm_head MXFP8 / GDN 8-bit 探针)",
+      "category": "ops",
+      "gain": "#16 (-1.214 ms/step) + #18 (-0.731 ms/step)",
+      "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/02-astra-framework-patches",
+      "summary": "涵盖固定采信率评测开关、QLIV2 放开 MTP=2 64-state 配对、SharedExpert 双流重叠、QSA 连续分平面、GDN 条件 empty_like、PLE 2048 向量化，以及仅作用于 MTP Draft lm_head 的 MXFP8 量化（Target 100% 无损）。",
+      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md"
+    },
+    {
+      "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "hardware": "Ascend950DT (28 AIC / 56 AIV, 1650 MHz)",
+      "name": "稳态 16-Step Profiling 快照 (Champion #9 / #15 / #18)",
+      "category": "memory",
+      "gain": "全链路 Top-25 算子演进追踪",
+      "path": "optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/03-profiling-snapshots",
+      "summary": "记录 Champion #9 (37.18 ms/step)、#15 (32.39 ms/step)、#18 (30.44 ms/step) 的 16-step 满批 C=112 Top-25 算子耗时。",
+      "report_page": "./optimizations/qwen4-35b-a3b_c4_ascend950dt_16k-pured/LEDGER.md"
     },
     {
       "case_id": "qwen4-35b-a3b_c8_ascend950dt_128k-purep",
@@ -306,6 +431,30 @@
       "name": "v7 早期功能冒烟数据直接外推",
       "impact": "不可作为真实数值路径性能依据",
       "reason": "v7 尚未接入完整标量 V 转置与动态 K/P scale，须以 v8/v9 同输入 FP32 对照（min_cos>=0.990）后的实测为准。"
+    },
+    {
+      "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "name": "Stage 2 RLE / 标量 bitmap ELF / Triton v2 单循环融合",
+      "impact": "负收益或 UB spill",
+      "reason": "16K 14.8% 块密度下 run-length 仅 1.15；标量 PIPE_S 跑不过 PIPE_V 硬件排序，Triton 合并循环触发 UB spill。"
+    },
+    {
+      "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "name": "TGR v5b 融合 DynamicMxQuant",
+      "impact": "负收益",
+      "reason": "实测独立 DynamicMxQuant 仅 3.26 us/次，低于 C1 扩容对齐 32-elem block 的 +20% 成本。"
+    },
+    {
+      "case_id": "qwen4-35b-a3b_c4_ascend950dt_16k-pured",
+      "model": "Qwen4-35B-A3B",
+      "kv_type": "W4A4C4 (MXFP4)",
+      "name": "MTP Draft QSA TopK=512/1024 与 Draft lm_head MXFP4",
+      "impact": "真实采样 MTP 接受率下降 0.745~1.416 pp（超 0.2 pp 红线）",
+      "reason": "虽不损目标分布，但草稿接受率掉点超标，按反假通过门禁止损。"
     },
     {
       "case_id": "qwen4-35b-a3b_c8_ascend950dt_128k-purep",

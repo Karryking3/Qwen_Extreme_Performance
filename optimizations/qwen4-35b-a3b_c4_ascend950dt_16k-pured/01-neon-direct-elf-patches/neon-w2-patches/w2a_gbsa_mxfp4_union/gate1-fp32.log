@@ -1,0 +1,109 @@
+Optional module torchcodec.decoders is installed but failed to import: No module named 'torchcodec'
+Failed to register legacy module 'attention_to_ffn': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'causal_conv1d_fn': No module named 'cann_ops_transformer.ops.mamba'
+Failed to register legacy module 'causal_conv1d_update': No module named 'cann_ops_transformer.ops.mamba'
+Failed to register legacy module 'comm_context': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'compressor': No module named 'cann_ops_transformer.ops.attention.compressor'
+Failed to register legacy module 'deep_ep': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'dense_lightning_indexer_kl_loss_grad': No module named 'cann_ops_transformer.ops.attention.dense_lightning_indexer_kl_loss_grad'
+Failed to register legacy module 'dense_lightning_indexer_softmax_lse': No module named 'cann_ops_transformer.ops.attention.dense_lightning_indexer_softmax_lse_v2'
+Failed to register legacy module 'elastic_buffer': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'flash_attn': No module named 'cann_ops_transformer.ops.attention.flash_attn'
+Failed to register legacy module 'flash_mla': No module named 'cann_ops_transformer.ops.attention.flash_mla'
+Failed to register legacy module 'flash_attn_grad': No module named 'cann_ops_transformer.ops.attention.flash_attn_grad'
+legacy module 'generic_block_sparse_attention' is overridden by a package entry point, skip registering it
+Failed to register legacy module 'ffn_to_attention': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'grouped_matmul_activation_quant': No module named 'cann_ops_transformer.ops.gmm'
+Failed to register legacy module 'indexer_quant_cache': No module named 'cann_ops_transformer.ops.attention.indexer_quant_cache'
+Failed to register legacy module 'inplace_partial_rotary_mul': No module named 'cann_ops_transformer.ops.posembedding'
+Failed to register legacy module 'inplace_partial_rotary_mul_backward': No module named 'cann_ops_transformer.ops.posembedding'
+Failed to register legacy module 'kv_compress_epilog': No module named 'cann_ops_transformer.ops.attention.kv_compress_epilog'
+Failed to register legacy module 'kv_quant_sparse_flash_attention': No module named 'cann_ops_transformer.ops.attention.kv_quant_sparse_flash_attention_v2'
+Failed to register legacy module 'lightning_indexer': No module named 'cann_ops_transformer.ops.attention.lightning_indexer_v2'
+Failed to register legacy module 'lightning_indexer_kl_loss': No module named 'cann_ops_transformer.ops.attention.lightning_indexer_kl_loss'
+Failed to register legacy module 'mega_moe': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'quant_reduce_scatter': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'quant_all_reduce': No module named 'cann_ops_transformer.ops.mc2'
+Failed to register legacy module 'mhc_post': No module named 'cann_ops_transformer.ops.mhc'
+Failed to register legacy module 'mhc_post_backward': No module named 'cann_ops_transformer.ops.mhc'
+Failed to register legacy module 'mhc_pre_sinkhorn': No module named 'cann_ops_transformer.ops.mhc'
+Failed to register legacy module 'mhc_pre_sinkhorn_backward': No module named 'cann_ops_transformer.ops.mhc'
+Failed to register legacy module 'mixed_quant_flash_attn': No module named 'cann_ops_transformer.ops.attention.mixed_quant_flash_attn'
+Failed to register legacy module 'mixed_quant_flash_attn_metadata': No module named 'cann_ops_transformer.ops.attention.mixed_quant_flash_attn'
+Failed to register legacy module 'mixed_quant_sparse_flash_mla': No module named 'cann_ops_transformer.ops.attention.mixed_quant_sparse_flash_mla'
+Failed to register legacy module 'moe_finalize_routing': No module named 'cann_ops_transformer.ops.moe'
+Failed to register legacy module 'moe_init_routing': No module named 'cann_ops_transformer.ops.moe'
+Failed to register legacy module 'moe_re_routing': No module named 'cann_ops_transformer.ops.moe'
+Failed to register legacy module 'moe_token_permute': No module named 'cann_ops_transformer.ops.moe'
+Failed to register legacy module 'msa_index_score': No module named 'cann_ops_transformer.ops.attention.msa_index_score'
+Failed to register legacy module 'qkv_rms_norm_rope_cache_with_k_scale': No module named 'cann_ops_transformer.ops.posembedding'
+Failed to register legacy module 'quant_compressor': No module named 'cann_ops_transformer.ops.attention.quant_compressor'
+Failed to register legacy module 'quant_flash_attn': No module named 'cann_ops_transformer.ops.attention.quant_flash_attn'
+Failed to register legacy module 'quant_lightning_indexer': No module named 'cann_ops_transformer.ops.attention.quant_lightning_indexer_v2'
+Failed to register legacy module 'quant_sparse_flash_mla': No module named 'cann_ops_transformer.ops.attention.quant_sparse_flash_mla'
+Failed to register legacy module 'scatter_pa_kv_cache_with_k_scale': No module named 'cann_ops_transformer.ops.attention.scatter_pa_kv_cache_with_k_scale'
+Failed to register legacy module 'sparse_flash_mla': No module named 'cann_ops_transformer.ops.attention.sparse_flash_mla'
+Failed to register legacy module 'sparse_flash_mla_grad': No module named 'cann_ops_transformer.ops.attention.sparse_flash_mla_grad'
+Failed to register legacy module 'sparse_flash_mla_softmax_l1_norm': No module named 'cann_ops_transformer.ops.attention.sparse_flash_mla_softmax_l1_norm'
+Failed to register legacy module 'sparse_lightning_indexer_kl_loss_grad': No module named 'cann_ops_transformer.ops.attention.sparse_lightning_indexer_kl_loss_grad'
+Failed to register legacy module 'generic_block_sparse_attention_grad': No module named 'cann_ops_transformer.ops.attention.generic_block_sparse_attention_grad'
+Failed to register legacy module 'stem_oam_prep_paged_kv': No module named 'cann_ops_transformer.ops.attention.stem_oam_prep_paged_kv'
+Failed to register legacy module 'stem_oam_prep_varlen_q': No module named 'cann_ops_transformer.ops.attention.stem_oam_prep_varlen_q'
+Failed to register legacy module 'und_gen_qkv_rms_norm_rope_cache': No module named 'cann_ops_transformer.ops.posembedding'
+Failed to register legacy module 'fused_causal_conv1d': No module named 'cann_ops_transformer.ops.attention.fused_causal_conv1d'
+Failed to register legacy module 'fused_causal_conv1d_': No module named 'cann_ops_transformer.ops.attention.inplace_fused_causal_conv1d'
+Failed to register legacy module 'block_sparse_attention': No module named 'cann_ops_transformer.ops.attention.block_sparse_attention'
+Failed to register legacy module 'block_attention_residuals': No module named 'cann_ops_transformer.ops.mhc'
+Failed to register legacy module 'block_attention_residuals_backward': No module named 'cann_ops_transformer.ops.mhc'
+Failed to register legacy module 'apply_rotary_pos_emb': No module named 'cann_ops_transformer.ops.posembedding'
+Failed to register legacy module 'apply_rotary_pos_emb_grad': No module named 'cann_ops_transformer.ops.posembedding'
+Failed to register legacy module 'mla_prolog': No module named 'cann_ops_transformer.ops.attention.mla_prolog_v3'
+Failed to register legacy module 'quant_flash_mla': No module named 'cann_ops_transformer.ops.attention.quant_flash_mla'
+[1/2] c++ -MMD -MF generic_block_sparse_attention.o.d -DTORCH_EXTENSION_NAME=generic_block_sparse_attention -DTORCH_API_INCLUDE_EXTENSION_H -I/workspace/rsi_code/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_api/include -I/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer/op_api/include -I/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/pkg-tiling/vendors/w2a_gbsa_transformer/op_api/include -I/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/pkg-v2/vendors/w2a_gbsa_transformer/op_api/include -I/usr/local/Ascend/cann-9.3.0.P253/opp/vendors/batch_invariant/op_api/include -I/usr/local/Ascend/cann-9.3.0.P253/include -I/usr/local/Ascend/cann-9.3.0.P253/include/aclnnop -I/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/include -I/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/include/third_party/hccl/inc -I/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/include/third_party/acl/inc -I/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/include/third_party/op-plugin -I/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/py-v2/cann_ops_transformer_w2a_gbsa/common -isystem /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include -isystem /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include -isystem /usr/local/python3.12.13/include/python3.12 -fPIC -std=c++20 -O3 -w -fPIC -fstack-protector-all -Wl,-z,relro,-z,now,-z,noexecstack -pie -s -fvisibility=hidden -D_FORTIFY_SOURCE=2 -D_GLIBCXX_USE_CXX11_ABI=1 -c /home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/py-v2/cann_ops_transformer_w2a_gbsa/csrc/attention/generic_block_sparse_attention.cpp -o generic_block_sparse_attention.o 
+[2/2] c++ generic_block_sparse_attention.o -shared -L/workspace/rsi_code/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_api/lib -L/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer/op_api/lib -L/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/pkg-tiling/vendors/w2a_gbsa_transformer/op_api/lib -L/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/pkg-v2/vendors/w2a_gbsa_transformer/op_api/lib -L/usr/local/Ascend/cann-9.3.0.P253/opp/vendors/batch_invariant/op_api/lib -L/usr/local/Ascend/cann-9.3.0.P253/lib64 -lascendcl -L/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/lib -ltorch_npu -L/usr/local/python3.12.13/lib/python3.12/site-packages/torch/lib -lc10 -ltorch_cpu -ltorch -ltorch_python -o generic_block_sparse_attention.so
+[DEDUP_CHECK] B=1,q=3,S=16387,ov=0.85: BIT-EXACT (u_cnt=663)
+[FP32_REF] qk_scale=0.5: cos(base,fp32)=0.913922 (mae=0.004111), cos(union,fp32)=0.918794 (mae=0.003948), cos(base,union)=0.961111
+[DEDUP_CHECK] B=1,q=3,S=16387,ov=0.85: BIT-EXACT (u_cnt=663)
+[FP32_REF] qk_scale=1.5: cos(base,fp32)=0.866118 (mae=0.030895), cos(union,fp32)=0.866090 (mae=0.030783), cos(base,union)=0.953241
+[ACC] diag_B1_q3_S16387_ov85: max_abs=0.453491, mean_abs=0.014956, cos=0.953241, nan_or_inf=False (base_nf=0, union_nf=0/12288)
+[DIAG] diag_B1_q3_S16387_ov85: by_slot=[0, 0, 0], by_kvhead=[0, 0], bank0=0, bank1=0
+[DIAG] diag_B1_q3_S16387_ov85: by_union_row=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[DIAG] diag_B1_q3_S16387_ov85: u_cnt min/max=663/663, u_idx_used_min=11, mask_bits=[4098, 4100, 4102], qs_u8 min/max=126/127 (0xff=0)
+[DIAG] diag_B1_q3_S16387_ov85: sentinel=0, zeros=2/12288, b_fin_absmax=0.667969, finite_cnt=12288/12288, finite_max_abs=0.453491, finite_cos=0.953241
+[DIAG] diag_B1_q3_S16387_ov85: s0h0(nf=0,max=0.2129,cos=0.9523) s0h1(nf=0,max=0.4535,cos=0.9476) s1h0(nf=0,max=0.2871,cos=0.9540) s1h1(nf=0,max=0.2744,cos=0.9585) s2h0(nf=0,max=0.1729,cos=0.9507) s2h1(nf=0,max=0.1450,cos=0.9546)
+[DIAG] diag_B1_q3_S16387_ov85: by_batch_cos=[0.9532]
+[ACC] qwen4_d_verify_B16_S16387_ov85: max_abs=0.771484, mean_abs=0.014757, cos=0.955709, nan_or_inf=False (base_nf=0, union_nf=0/196608)
+[DIAG] qwen4_d_verify_B16_S16387_ov85: by_slot=[0, 0, 0], by_kvhead=[0, 0], bank0=0, bank1=0
+[DIAG] qwen4_d_verify_B16_S16387_ov85: by_union_row=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[DIAG] qwen4_d_verify_B16_S16387_ov85: u_cnt min/max=658/665, u_idx_used_min=0, mask_bits=[65568, 65600, 65632], qs_u8 min/max=125/127 (0xff=0)
+[DIAG] qwen4_d_verify_B16_S16387_ov85: sentinel=0, zeros=7/196608, b_fin_absmax=1.054688, finite_cnt=196608/196608, finite_max_abs=0.771484, finite_cos=0.955709
+[DIAG] qwen4_d_verify_B16_S16387_ov85: s0h0(nf=0,max=0.4893,cos=0.9562) s0h1(nf=0,max=0.5020,cos=0.9600) s1h0(nf=0,max=0.4922,cos=0.9545) s1h1(nf=0,max=0.4961,cos=0.9595) s2h0(nf=0,max=0.2882,cos=0.9532) s2h1(nf=0,max=0.7715,cos=0.9502)
+[DIAG] qwen4_d_verify_B16_S16387_ov85: by_batch_cos=[0.9511, 0.9465, 0.959, 0.9567, 0.9563, 0.9569, 0.9581, 0.9711, 0.9587, 0.9529, 0.9477, 0.9594, 0.9537, 0.9478, 0.9576, 0.9529]
+[ACC] diag_B1_q3_S16387_ov100_multi_tile: max_abs=0.000244, mean_abs=0.000000, cos=1.000000, nan_or_inf=False (base_nf=0, union_nf=0/12288)
+[ACC] qwen4_d_verify_B8_S4098_ov0_worst: max_abs=0.474609, mean_abs=0.014953, cos=0.957742, nan_or_inf=False (base_nf=0, union_nf=0/98304)
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: by_slot=[0, 0, 0], by_kvhead=[0, 0], bank0=0, bank1=0
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: by_union_row=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: u_cnt min/max=884/904, u_idx_used_min=0, mask_bits=[32768, 32784, 32800], qs_u8 min/max=125/127 (0xff=0)
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: sentinel=0, zeros=0/98304, b_fin_absmax=0.980469, finite_cnt=98304/98304, finite_max_abs=0.474609, finite_cos=0.957742
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: s0h0(nf=0,max=0.4746,cos=0.9633) s0h1(nf=0,max=0.3384,cos=0.9559) s1h0(nf=0,max=0.4619,cos=0.9573) s1h1(nf=0,max=0.4297,cos=0.9588) s2h0(nf=0,max=0.3340,cos=0.9493) s2h1(nf=0,max=0.3652,cos=0.9587)
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: by_batch_cos=[0.9587, 0.9503, 0.956, 0.9602, 0.9627, 0.9553, 0.959, 0.9624]
+[ACC] qwen4_d_verify_B8_q2_S8193: max_abs=0.507812, mean_abs=0.014418, cos=0.953626, nan_or_inf=False (base_nf=0, union_nf=0/65536)
+[DIAG] qwen4_d_verify_B8_q2_S8193: by_slot=[0, 0], by_kvhead=[0, 0], bank0=0, bank1=0
+[DIAG] qwen4_d_verify_B8_q2_S8193: by_union_row=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[DIAG] qwen4_d_verify_B8_q2_S8193: u_cnt min/max=583/588, u_idx_used_min=0, mask_bits=[32768, 32784], qs_u8 min/max=125/127 (0xff=0)
+[DIAG] qwen4_d_verify_B8_q2_S8193: sentinel=0, zeros=4/65536, b_fin_absmax=1.007812, finite_cnt=65536/65536, finite_max_abs=0.507812, finite_cos=0.953626
+[DIAG] qwen4_d_verify_B8_q2_S8193: s0h0(nf=0,max=0.2988,cos=0.9570) s0h1(nf=0,max=0.5000,cos=0.9452) s1h0(nf=0,max=0.2627,cos=0.9633) s1h1(nf=0,max=0.5078,cos=0.9523)
+[DIAG] qwen4_d_verify_B8_q2_S8193: by_batch_cos=[0.9503, 0.9427, 0.9554, 0.9634, 0.9588, 0.9543, 0.9482, 0.9543]
+[ACC] diag_B1_q3_S16_ov100_single_tile: max_abs=0.000000, mean_abs=0.000000, cos=1.000000, nan_or_inf=False (base_nf=0, union_nf=0/12288)
+[ACC] qwen4_d_verify_B8_S15_short: max_abs=0.000000, mean_abs=0.000000, cos=1.000000, nan_or_inf=False (base_nf=0, union_nf=0/98304)
+[BENCH] B=112, q=3, S=16387, overlap=0.85 | baseline_X1 [NPUGraph(20x)]: P50=1191.63 us, P99=1192.84 us
+[BENCH] B=112, q=3, S=16387, overlap=0.85 | union_X3 [NPUGraph(20x)]: P50=655.30 us, P99=656.21 us
+[SUMMARY] Speedup=1.82x (1191.63 -> 655.30 us)
+Traceback (most recent call last):
+  File "/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/bench-fp32-local.py", line 426, in <module>
+    main()
+  File "/home/workspace/perf_res/qwen4_16k_pured_c4_rsi/wave2a_gbsa/bench-fp32-local.py", line 422, in main
+    assert all(results), f"Accuracy failed: {sum(results)}/{len(results)} passed"
+           ^^^^^^^^^^^^
+AssertionError: Accuracy failed: 3/7 passed
+[ERROR] 2026-12-28-11:14:23 (PID:158162, Device:0, RankID:-1) ERR99999 UNKNOWN application exception

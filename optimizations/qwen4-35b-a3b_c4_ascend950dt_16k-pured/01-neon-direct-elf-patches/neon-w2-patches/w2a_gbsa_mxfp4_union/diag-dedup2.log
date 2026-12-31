@@ -1,0 +1,30 @@
+[ACC] diag_B1_q3_S16_ov100_single_tile: max_abs=0.632812, mean_abs=0.121233, cos=0.000000, nan_or_inf=False (base_nf=0, union_nf=0/12288)
+[DIAG] diag_B1_q3_S16_ov100_single_tile: by_slot=[0, 0, 0], by_kvhead=[0, 0], bank0=0, bank1=0
+[DIAG] diag_B1_q3_S16_ov100_single_tile: by_union_row=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[DIAG] diag_B1_q3_S16_ov100_single_tile: u_cnt min/max=4/4, u_idx_used_min=0, mask_bits=[28, 30, 32], qs_u8 min/max=124/125 (0xff=0)
+[DIAG] diag_B1_q3_S16_ov100_single_tile: sentinel_untouched=0/12288, finite_cnt=12288/12288, finite_max_abs=0.632812, finite_mean_abs=0.121233, finite_cos=0.000000
+[ACC] diag_B1_q3_S16387_ov100_multi_tile: max_abs=84073670733395928961165796562731794432.000000, mean_abs=inf, cos=0.000000, nan_or_inf=False (base_nf=0, union_nf=0/12288)
+[DIAG] diag_B1_q3_S16387_ov100_multi_tile: by_slot=[0, 0, 0], by_kvhead=[0, 0], bank0=0, bank1=0
+[DIAG] diag_B1_q3_S16387_ov100_multi_tile: by_union_row=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[DIAG] diag_B1_q3_S16387_ov100_multi_tile: u_cnt min/max=513/513, u_idx_used_min=11, mask_bits=[4098, 4100, 4102], qs_u8 min/max=124/125 (0xff=0)
+[DIAG] diag_B1_q3_S16387_ov100_multi_tile: sentinel_untouched=0/12288, finite_cnt=12288/12288, finite_max_abs=84073670733395928961165796562731794432.000000, finite_mean_abs=inf, finite_cos=0.000000
+[ACC] qwen4_d_verify_B16_S16387_ov85: max_abs=nan, mean_abs=nan, cos=nan, nan_or_inf=True (base_nf=0, union_nf=16403/196608)
+[DIAG] qwen4_d_verify_B16_S16387_ov85: by_slot=[6143, 5119, 5141], by_kvhead=[53, 16350], bank0=6159, bank1=10244
+[DIAG] qwen4_d_verify_B16_S16387_ov85: by_union_row=[1, 9, 5, 5, 1504, 1543, 1537, 1539, 4, 3, 6, 3, 1257, 1282, 1284, 1280, 4, 9, 9, 7, 1253, 1285, 1283, 1291]
+[DIAG] qwen4_d_verify_B16_S16387_ov85: u_cnt min/max=658/665, u_idx_used_min=0, mask_bits=[65568, 65600, 65632], qs_u8 min/max=124/126 (0xff=0)
+[DIAG] qwen4_d_verify_B16_S16387_ov85: sentinel_untouched=0/196608, finite_cnt=180205/196608, finite_max_abs=338953138925153547590470800371487866880.000000, finite_mean_abs=inf, finite_cos=0.000000
+[ACC] qwen4_d_verify_B8_S4098_ov0_worst: max_abs=nan, mean_abs=nan, cos=nan, nan_or_inf=True (base_nf=0, union_nf=8160/98304)
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: by_slot=[3060, 3060, 2040], by_kvhead=[0, 8160], bank0=3060, bank1=5100
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: by_union_row=[0, 0, 0, 0, 756, 768, 768, 768, 0, 0, 0, 0, 756, 768, 768, 768, 0, 0, 0, 0, 504, 512, 512, 512]
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: u_cnt min/max=884/904, u_idx_used_min=0, mask_bits=[32768, 32784, 32800], qs_u8 min/max=124/126 (0xff=0)
+[DIAG] qwen4_d_verify_B8_S4098_ov0_worst: sentinel_untouched=0/98304, finite_cnt=90144/98304, finite_max_abs=0.056396, finite_mean_abs=0.006397, finite_cos=0.600158
+[ACC] qwen4_d_verify_B8_S15_short: max_abs=nan, mean_abs=nan, cos=nan, nan_or_inf=True (base_nf=0, union_nf=45658/98304)
+[DIAG] qwen4_d_verify_B8_S15_short: by_slot=[16826, 16308, 12524], by_kvhead=[22772, 22886], bank0=26186, bank1=19472
+[DIAG] qwen4_d_verify_B8_S15_short: by_union_row=[1976, 2048, 2048, 2402, 2208, 2048, 2048, 2048, 2448, 2304, 2304, 2304, 1776, 1536, 1536, 2100, 1240, 1024, 1024, 1544, 1792, 1792, 1792, 2316]
+[DIAG] qwen4_d_verify_B8_S15_short: u_cnt min/max=4/4, u_idx_used_min=0, mask_bits=[208, 224, 240], qs_u8 min/max=124/126 (0xff=0)
+[DIAG] qwen4_d_verify_B8_S15_short: sentinel_untouched=0/98304, finite_cnt=52646/98304, finite_max_abs=0.710938, finite_mean_abs=0.122629, finite_cos=-0.000000
+[ACC] qwen4_d_verify_B8_q2_S8193: max_abs=nan, mean_abs=nan, cos=nan, nan_or_inf=True (base_nf=0, union_nf=97/65536)
+[DIAG] qwen4_d_verify_B8_q2_S8193: by_slot=[50, 47], by_kvhead=[53, 44], bank0=50, bank1=47
+[DIAG] qwen4_d_verify_B8_q2_S8193: by_union_row=[7, 6, 8, 3, 9, 5, 3, 9, 3, 2, 5, 9, 7, 3, 7, 11]
+[DIAG] qwen4_d_verify_B8_q2_S8193: u_cnt min/max=583/588, u_idx_used_min=0, mask_bits=[32768, 32784], qs_u8 min/max=124/126 (0xff=0)
+[DIAG] qwen4_d_verify_B8_q2_S8193: sentinel_untouched=1/65536, finite_cnt=65439/65536, finite_max_abs=338953138925153547590470800371487866880.000000, finite_mean_abs=inf, finite_cos=0.000000

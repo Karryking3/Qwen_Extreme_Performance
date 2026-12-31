@@ -1,0 +1,53 @@
+diff --git a/vllm_ascend/d5_counts.py b/vllm_ascend/d5_counts.py
+new file mode 100644
+index 0000000..93309c4
+--- /dev/null
++++ b/vllm_ascend/d5_counts.py
+@@ -0,0 +1,23 @@
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _d5_counts(tokens, mapping, cu, drafted, verified, STRIDE: tl.constexpr):
++    i = tl.program_id(0) * 32 + tl.arange(0, 32)
++    mask = i < 112
++    row = tl.load(mapping + i, mask, 0)
++    t = tokens + row * STRIDE
++    a = tl.load(t, mask, -1)
++    b = tl.load(t + 1, mask, -1)
++    count = (a != -1).to(tl.int32) + (b != -1).to(tl.int32)
++    budget = tl.load(cu + i + 1, mask, 0) - tl.load(cu + i, mask, 0) - 1
++    tl.store(drafted + i, count, mask)
++    tl.store(verified + i, tl.minimum(count, budget), mask)
++
++
++def counts(tokens, mapping, cu):
++    a = torch.empty((112,), device=tokens.device, dtype=torch.int64)
++    b = torch.empty_like(a)
++    _d5_counts[(4,)](tokens, mapping, cu, a, b, tokens.stride(0))
++    return a,b
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index fd12052..b53e6ea 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -1806,6 +1806,19 @@ class NPUModelRunner(GPUModelRunner):
+ 
+         self.debugger.step(**kwargs)
+ 
++    def _get_num_drafted_and_verified(self, input_batch):
++        import os
++        if (os.getenv("D5_COUNTS") == "1" and self.speculator is not None
++                and input_batch.num_draft_tokens_per_req is not None
++                and self.model_state.num_new_sampled_tokens_per_step == 1
++                and input_batch.idx_mapping.shape == (112,) and input_batch.idx_mapping.is_contiguous()
++                and input_batch.cu_num_logits.shape == (113,) and input_batch.cu_num_logits.is_contiguous()
++                and self.req_states.draft_tokens.shape[1:] == (2,)
++                and self.req_states.draft_tokens.stride(1) == 1):
++            from vllm_ascend.d5_counts import counts
++            return counts(self.req_states.draft_tokens, input_batch.idx_mapping, input_batch.cu_num_logits)
++        return super()._get_num_drafted_and_verified(input_batch)
++
+     @staticmethod
+     def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:
+         if not logger.isEnabledFor(logging.DEBUG):

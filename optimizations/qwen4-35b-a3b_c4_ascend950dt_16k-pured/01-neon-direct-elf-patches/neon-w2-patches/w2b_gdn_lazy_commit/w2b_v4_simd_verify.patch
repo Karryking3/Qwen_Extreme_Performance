@@ -1,0 +1,765 @@
+diff --git a/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py b/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
+index e33ffde..94edaf3 100644
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm/verify.py
+@@ -46,6 +46,9 @@ _VALUE_ROWS_PER_SID = HEAD_DIM // _SUBCORES
+ _BF16_ALIGNMENT = 32 // 2  # 32 bytes, expressed in BF16 elements.
+ _FP32_ALIGNMENT = 32 // 4  # 32 bytes, expressed in FP32 elements.
+ _REPLAY_UB_STRIDE = (REPLAY_DIM + _FP32_ALIGNMENT - 1) // _FP32_ALIGNMENT * _FP32_ALIGNMENT
++_LAZY_VALUE_TILE = 64
++_LAZY_SIMD_ROW_GROUP = 4
++_KEY_SECOND_HALF = REPLAY_KEY_OFFSET + HEAD_DIM // 2
+ 
+ 
+ @dataclass(frozen=True)
+@@ -74,6 +77,7 @@ class ChunkedVerifyKey:
+     scale: float
+     sp_beta: float
+     threshold: float
++    has_lazy_commit: bool = False
+ 
+ 
+ def _make_chunked_verify_jit() -> Any:
+@@ -112,6 +116,212 @@ def _make_chunked_verify_jit() -> Any:
+                 T.copy(Q[vr, h, 0:HEAD_DIM], probes_l1[_PROBE_CAPACITY + pos, 0:HEAD_DIM])
+         T.ascend_set_flag("MTE2_MTE1", flag_id)
+ 
++    @T.macro
++    def simd_verify_head(
++        projection_ub,
++        gram_ub,
++        v_ub,
++        k_ub,
++        q_ub,
++        prev_replay_ub,
++        decay_ub,
++        beta_ub,
++        key_inv_norm_ub,
++        query_inv_norm_ub,
++        out_ub,
++        replay_ub,
++        slot,
++        valid_page,
++        prev_count,
++        begin,
++        end,
++        scale,
++        window,
++        has_lazy,
++    ):
++        with T.SimdVF():
++            full = T.simd.pset(32)
++            one = T.simd.pset(32, "PAT_VL1")
++            zero_f32 = T.simd.vdup(0.0, "float32", full)
++            zero_bf16 = T.reinterpret(
++                "bfloat16x128",
++                T.simd.vor(
++                    T.reinterpret("uint16x128", T.simd.vcvt(zero_f32, "bfloat16", part=0)),
++                    T.reinterpret("uint16x128", T.simd.vcvt(zero_f32, "bfloat16", part=1)),
++                ),
++            )
++            proj_k_e = T.simd.alloc_local((window,), "float32")
++            proj_k_o = T.simd.alloc_local((window,), "float32")
++            proj_q_e = T.simd.alloc_local((window,), "float32")
++            proj_q_o = T.simd.alloc_local((window,), "float32")
++            for pt in T.unroll(window, explicit=True):
++                if begin + pt < end and valid_page:
++                    pke, pko = T.simd.vdintlv(
++                        T.simd.vld(projection_ub[slot, pt, 0]),
++                        T.simd.vld(projection_ub[slot, pt, 64]),
++                    )
++                    pqe, pqo = T.simd.vdintlv(
++                        T.simd.vld(projection_ub[slot, _PROBE_CAPACITY + pt, 0]),
++                        T.simd.vld(projection_ub[slot, _PROBE_CAPACITY + pt, 64]),
++                    )
++                    proj_k_e[pt] = pke
++                    proj_k_o[pt] = pko
++                    proj_q_e[pt] = pqe
++                    proj_q_o[pt] = pqo
++
++            if has_lazy and valid_page and prev_count > 0:
++                for p_old in T.unroll(window, explicit=True):
++                    if p_old < prev_count:
++                        d_old = T.simd.vld(prev_replay_ub[slot, p_old, REPLAY_DECAY_OFFSET], dist="BRC_B32")
++                        k0, k1 = T.simd.vdintlv(
++                            T.simd.vld(prev_replay_ub[slot, p_old, REPLAY_KEY_OFFSET]),
++                            T.simd.vld(prev_replay_ub[slot, p_old, _KEY_SECOND_HALF]),
++                        )
++                        de_e, de_o = T.simd.vdintlv(
++                            T.simd.vld(prev_replay_ub[slot, p_old, 0]),
++                            T.simd.vld(prev_replay_ub[slot, p_old, 64]),
++                        )
++                        for pt in T.unroll(window, explicit=True):
++                            if begin + pt < end:
++                                pk = T.simd.vld(k_ub[slot, pt, 0])
++                                dot_k = T.simd.vcadd(
++                                    T.simd.vadd(
++                                        T.simd.vmul(k0, T.simd.vcvt(pk, "float32", part=0)),
++                                        T.simd.vmul(k1, T.simd.vcvt(pk, "float32", part=1)),
++                                    ),
++                                    full,
++                                )
++                                dot_kv = T.simd.vdupv(dot_k, full)
++                                proj_k_e[pt] = T.simd.vadd(T.simd.vmul(proj_k_e[pt], d_old), T.simd.vmul(de_e, dot_kv))
++                                proj_k_o[pt] = T.simd.vadd(T.simd.vmul(proj_k_o[pt], d_old), T.simd.vmul(de_o, dot_kv))
++
++                                pq = T.simd.vld(q_ub[slot, pt, 0])
++                                dot_q = T.simd.vcadd(
++                                    T.simd.vadd(
++                                        T.simd.vmul(k0, T.simd.vcvt(pq, "float32", part=0)),
++                                        T.simd.vmul(k1, T.simd.vcvt(pq, "float32", part=1)),
++                                    ),
++                                    full,
++                                )
++                                dot_qv = T.simd.vdupv(dot_q, full)
++                                proj_q_e[pt] = T.simd.vadd(T.simd.vmul(proj_q_e[pt], d_old), T.simd.vmul(de_e, dot_qv))
++                                proj_q_o[pt] = T.simd.vadd(T.simd.vmul(proj_q_o[pt], d_old), T.simd.vmul(de_o, dot_qv))
++
++            uw_e = T.simd.alloc_local((window,), "float32")
++            uw_o = T.simd.alloc_local((window,), "float32")
++            cum_decay = T.simd.alloc_local((1,), "float32")
++            pred_e = T.simd.alloc_local((1,), "float32")
++            pred_o = T.simd.alloc_local((1,), "float32")
++            out_e = T.simd.alloc_local((1,), "float32")
++            out_o = T.simd.alloc_local((1,), "float32")
++            cum_decay[0] = T.simd.vdup(1.0, "float32", full)
++            for t in T.unroll(window, explicit=True):
++                if begin + t < end:
++                    if valid_page:
++                        decay_v = T.simd.vld(decay_ub[slot, t], dist="BRC_B32")
++                        beta_v = T.simd.vld(beta_ub[slot, t], dist="BRC_B32")
++                        kinv_v = T.simd.vld(key_inv_norm_ub[slot, t], dist="BRC_B32")
++                        qinv_v = T.simd.vld(query_inv_norm_ub[slot, t], dist="BRC_B32")
++                        cum_decay[0] = T.simd.vmul(cum_decay[0], decay_v)
++                        pred_e[0] = T.simd.vmul(cum_decay[0], proj_k_e[t])
++                        pred_o[0] = T.simd.vmul(cum_decay[0], proj_k_o[t])
++                        out_e[0] = T.simd.vmul(cum_decay[0], proj_q_e[t])
++                        out_o[0] = T.simd.vmul(cum_decay[0], proj_q_o[t])
++                        for j in T.unroll(window, explicit=True):
++                            if j < t:
++                                uw_e[j] = T.simd.vmul(uw_e[j], decay_v)
++                                uw_o[j] = T.simd.vmul(uw_o[j], decay_v)
++                                g_jt = T.simd.vld(gram_ub[slot, j, t], dist="BRC_B32")
++                                g_jq = T.simd.vld(gram_ub[slot, j, _PROBE_CAPACITY + t], dist="BRC_B32")
++                                pred_e[0] = T.simd.vadd(pred_e[0], T.simd.vmul(uw_e[j], g_jt))
++                                pred_o[0] = T.simd.vadd(pred_o[0], T.simd.vmul(uw_o[j], g_jt))
++                                out_e[0] = T.simd.vadd(out_e[0], T.simd.vmul(uw_e[j], g_jq))
++                                out_o[0] = T.simd.vadd(out_o[0], T.simd.vmul(uw_o[j], g_jq))
++                        v_pk = T.simd.vld(v_ub[slot, t, 0])
++                        v_e = T.simd.vcvt(v_pk, "float32", part=0)
++                        v_o = T.simd.vcvt(v_pk, "float32", part=1)
++                        corr_e = T.simd.vmul(T.simd.vsub(v_e, T.simd.vmul(pred_e[0], kinv_v)), beta_v)
++                        corr_o = T.simd.vmul(T.simd.vsub(v_o, T.simd.vmul(pred_o[0], kinv_v)), beta_v)
++                        uw_e[t] = T.simd.vmul(corr_e, kinv_v)
++                        uw_o[t] = T.simd.vmul(corr_o, kinv_v)
++                        g_tq = T.simd.vld(gram_ub[slot, t, _PROBE_CAPACITY + t], dist="BRC_B32")
++                        out_e_final = T.simd.vmuls(
++                            T.simd.vmul(T.simd.vadd(out_e[0], T.simd.vmul(uw_e[t], g_tq)), qinv_v),
++                            scale,
++                            full,
++                        )
++                        out_o_final = T.simd.vmuls(
++                            T.simd.vmul(T.simd.vadd(out_o[0], T.simd.vmul(uw_o[t], g_tq)), qinv_v),
++                            scale,
++                            full,
++                        )
++                        out_even = T.reinterpret("uint16x128", T.simd.vcvt(out_e_final, "bfloat16", part=0))
++                        out_odd = T.reinterpret("uint16x128", T.simd.vcvt(out_o_final, "bfloat16", part=1))
++                        T.simd.vsts(
++                            out_ub[slot, t, 0],
++                            T.reinterpret("bfloat16x128", T.simd.vor(out_even, out_odd)),  # codespell:ignore vor
++                            dist="NORM_B16",
++                        )
++                        corr_lo, corr_hi = T.simd.vintlv(corr_e, corr_o)
++                        T.simd.vsts(replay_ub[slot, t, 0], corr_lo, full)
++                        T.simd.vsts(replay_ub[slot, t, 64], corr_hi, full)
++                        k_pk = T.simd.vld(k_ub[slot, t, 0])
++                        nk_e = T.simd.vmul(T.simd.vcvt(k_pk, "float32", part=0), kinv_v)
++                        nk_o = T.simd.vmul(T.simd.vcvt(k_pk, "float32", part=1), kinv_v)
++                        nk_lo, nk_hi = T.simd.vintlv(nk_e, nk_o)
++                        T.simd.vsts(replay_ub[slot, t, REPLAY_KEY_OFFSET], nk_lo, full)
++                        T.simd.vsts(replay_ub[slot, t, _KEY_SECOND_HALF], nk_hi, full)
++                        T.simd.vsts(replay_ub[slot, t, REPLAY_DECAY_OFFSET], decay_v, one, dist="ONEPT_B32")
++                    else:
++                        T.simd.vsts(out_ub[slot, t, 0], zero_bf16, dist="NORM_B16")
++
++    @T.macro
++    def lazy_recur_tile(state_ub, prev_replay_ub, st_slot, slot, r_base, count, vbase, window):
++        with T.SimdVF():
++            keys0 = T.simd.alloc_local((window,), "float32")
++            keys1 = T.simd.alloc_local((window,), "float32")
++            decays = T.simd.alloc_local((window,), "float32")
++            for pos in T.unroll(window, explicit=True):
++                if pos < count:
++                    decays[pos] = T.simd.vld(prev_replay_ub[slot, r_base + pos, REPLAY_DECAY_OFFSET], dist="BRC_B32")
++                    key0, key1 = T.simd.vdintlv(
++                        T.simd.vld(prev_replay_ub[slot, r_base + pos, REPLAY_KEY_OFFSET]),
++                        T.simd.vld(prev_replay_ub[slot, r_base + pos, _KEY_SECOND_HALF]),
++                    )
++                    keys0[pos] = key0
++                    keys1[pos] = key1
++            for vr in T.serial(_LAZY_VALUE_TILE // _LAZY_SIMD_ROW_GROUP):
++                even_state = T.simd.alloc_local((_LAZY_SIMD_ROW_GROUP,), "float32")
++                odd_state = T.simd.alloc_local((_LAZY_SIMD_ROW_GROUP,), "float32")
++                for rr in T.unroll(_LAZY_SIMD_ROW_GROUP, explicit=True):
++                    packed = T.simd.vld(state_ub[st_slot, vr * _LAZY_SIMD_ROW_GROUP + rr, 0])
++                    even_state[rr] = T.simd.vcvt(packed, "float32", part=0)
++                    odd_state[rr] = T.simd.vcvt(packed, "float32", part=1)
++                for pos in T.unroll(window, explicit=True):
++                    if pos < count:
++                        decay_v = decays[pos]
++                        key0 = keys0[pos]
++                        key1 = keys1[pos]
++                        for rr in T.unroll(_LAZY_SIMD_ROW_GROUP, explicit=True):
++                            delta_v = T.simd.vld(
++                                prev_replay_ub[slot, r_base + pos, vbase + vr * _LAZY_SIMD_ROW_GROUP + rr],
++                                dist="BRC_B32",
++                            )
++                            even_state[rr] = T.simd.vadd(
++                                T.simd.vmul(even_state[rr], decay_v), T.simd.vmul(delta_v, key0)
++                            )
++                            odd_state[rr] = T.simd.vadd(
++                                T.simd.vmul(odd_state[rr], decay_v), T.simd.vmul(delta_v, key1)
++                            )
++                for rr in T.unroll(_LAZY_SIMD_ROW_GROUP, explicit=True):
++                    even = T.reinterpret("uint16x128", T.simd.vcvt(even_state[rr], "bfloat16", part=0))
++                    odd = T.reinterpret("uint16x128", T.simd.vcvt(odd_state[rr], "bfloat16", part=1))
++                    T.simd.vsts(
++                        state_ub[st_slot, vr * _LAZY_SIMD_ROW_GROUP + rr, 0],
++                        T.reinterpret("bfloat16x128", T.simd.vor(even, odd)),  # codespell:ignore vor
++                        dist="NORM_B16",
++                    )
++
+     @tilelang.jit(
+         target="ascend",
+         execution_backend="tvm_ffi",
+@@ -132,6 +342,7 @@ def _make_chunked_verify_jit() -> Any:
+         Out,
+         ProjWs,
+         GramWs,
++        PendingLens,
+         rows: T.int32,
+         pages: T.int32,
+         *,
+@@ -145,6 +356,7 @@ def _make_chunked_verify_jit() -> Any:
+         scale = key.scale
+         sp_beta = key.sp_beta
+         threshold = key.threshold
++        has_lazy_commit = key.has_lazy_commit
+         al_strides = key.al_strides
+         ga_strides = key.ga_strides
+         gb_strides = key.gb_strides
+@@ -158,7 +370,9 @@ def _make_chunked_verify_jit() -> Any:
+         ratio = hv // hk
+         height = ratio * HEAD_DIM
+ 
+-        na, ng, nb, nbi, nt, nv, ns, nr, noff, nids, nout = T.dynamic("na ng nb nbi nt nv ns nr noff nids nout")
++        na, ng, nb, nbi, nt, nv, ns, nr, noff, nids, nout, npend = T.dynamic(
++            "na ng nb nbi nt nv ns nr noff nids nout npend"
++        )
+         A: T.Tensor((na,), key.al_dtype)  # type: ignore[no-redef]
+         G: T.Tensor((ng,), "bfloat16")  # type: ignore[no-redef]
+         B: T.Tensor((nb,), "bfloat16")  # type: ignore[no-redef]
+@@ -173,6 +387,7 @@ def _make_chunked_verify_jit() -> Any:
+         Out: T.Tensor((nout,), "bfloat16")  # type: ignore[no-redef]
+         ProjWs: T.Tensor((blocks, DMA_SLOTS, _PROBE_ROWS, height), "float32")  # type: ignore[no-redef]
+         GramWs: T.Tensor((blocks, DMA_SLOTS, _PROBE_ROWS, _PROBE_ROWS), "float32")  # type: ignore[no-redef]
++        PendingLens: T.Tensor((npend,), "int32")  # type: ignore[no-redef]
+         total_tasks = rows * hk
+         waves = (total_tasks + blocks - 1) // blocks
+         head_split = (ratio % _SUBCORES) == 0
+@@ -190,6 +405,7 @@ def _make_chunked_verify_jit() -> Any:
+             and out_strides[1] % _BF16_ALIGNMENT == 0
+         )
+         use_block_r = head_split and rs_strides[3] == 1
++        pure_simd_fast = head_split and heads_per_sid == 1 and use_block_v and use_block_out and use_block_r
+ 
+         with T.Kernel(blocks) as block:
+             state_l1_0 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
+@@ -211,6 +427,9 @@ def _make_chunked_verify_jit() -> Any:
+             k_ub = T.alloc_shared((DMA_SLOTS, L, v_width), "bfloat16")
+             out_ub = T.alloc_shared((DMA_SLOTS, L * heads_per_sid, v_width), "bfloat16")
+             replay_ub = T.alloc_shared((DMA_SLOTS, heads_per_sid * L, _REPLAY_UB_STRIDE), "float32")
++            q_ub = T.alloc_shared((DMA_SLOTS, L, v_width), "bfloat16")
++            prev_replay_ub = T.alloc_shared((DMA_SLOTS, heads_per_sid * L, _REPLAY_UB_STRIDE), "float32")
++            state_ub = T.alloc_shared((DMA_SLOTS, _LAZY_VALUE_TILE, HEAD_DIM), "bfloat16")
+ 
+             with T.Cube():
+                 T.ascend_set_flag("FIX_M", 0)
+@@ -285,6 +504,9 @@ def _make_chunked_verify_jit() -> Any:
+                 for slot in T.unroll(DMA_SLOTS):
+                     T.ascend_set_flag("MTE3_V", slot)
+                     T.ascend_set_flag("V_MTE2", slot)
++                if has_lazy_commit:
++                    for st_slot in T.unroll(DMA_SLOTS):
++                        T.ascend_set_flag("MTE3_MTE2", 2 + st_slot)
+                 v_base = 0 if head_split else sid * _VALUE_ROWS_PER_SID
+                 h_offset = sid * heads_per_sid if head_split else 0
+                 proj_col0 = h_offset * HEAD_DIM
+@@ -337,130 +559,227 @@ def _make_chunked_verify_jit() -> Any:
+                                     K[token, head, v_base : v_base + v_width],
+                                     k_ub[slot, pos, 0:v_width],
+                                 )
++                    raw_prev_count = T.if_then_else(
++                        has_lazy_commit and valid_page, PendingLens[raw_page], 0
++                    )
++                    prev_count = T.min(T.max(raw_prev_count, 0), L)
++                    if has_lazy_commit and valid_page and prev_count > 0:
++                        for pos in T.serial(L):
++                            if begin + pos < end:
++                                token = begin + pos
++                                T.copy(
++                                    Q[token, head, v_base : v_base + v_width],
++                                    q_ub[slot, pos, 0:v_width],
++                                )
++                        for r in T.serial(heads_per_sid):
++                            h_prev = head * ratio + h_offset + r
++                            for pos in T.serial(L):
++                                if pos < prev_count:
++                                    rec_off = (
++                                        raw_page * rs_strides[0]
++                                        + h_prev * rs_strides[1]
++                                        + pos * rs_strides[2]
++                                    )
++                                    T.copy(
++                                        R[rec_off : rec_off + REPLAY_DIM],
++                                        prev_replay_ub[slot, r * L + pos, 0:REPLAY_DIM],
++                                    )
+                     T.ascend_set_flag("MTE2_V", slot)
++                    if has_lazy_commit and valid_page and prev_count > 0 and pure_simd_fast:
++                        h_st0 = head * ratio + h_offset
++                        s_row_pre = (
++                            raw_page * (ss_strides[0] // HEAD_DIM)
++                            + h_st0 * (ss_strides[1] // HEAD_DIM)
++                        )
++                        T.ascend_wait_flag("MTE3_MTE2", 2)
++                        T.copy(
++                            S[s_row_pre : s_row_pre + _LAZY_VALUE_TILE, 0:HEAD_DIM],
++                            state_ub[0, 0:_LAZY_VALUE_TILE, 0:HEAD_DIM],
++                        )
++                        T.ascend_set_flag("MTE2_V", 2)
+                     T.ascend_wait_flag("MTE2_V", slot)
+                     T.ascend_wait_flag("MTE3_V", slot)
+ 
+-                    with T.SimtVF(threads=vector_threads):
+-                        tid = get_thread_binding(0)
+-                        gate_page = T.if_then_else(
+-                            active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
+-                        )
+-                        if tid < heads_per_sid * L:
+-                            gate_head = head * ratio + h_offset + tid // L
+-                            pos = tid % L
+-                            token = begin + pos
+-                            gate_decay = T.alloc_var("float32", init=1.0)
+-                            gate_beta = T.alloc_var("float32", init=0.0)
+-                            if token < end and gate_page > 0 and gate_page < pages:
+-                                gate_input = T.cast(
+-                                    G[token * ga_strides[0] + gate_head * ga_strides[1]], "float32"
+-                                ) + T.cast(Bias[gate_head * bias_strides[0]], "float32")
+-                                scaled_input = gate_input * sp_beta
+-                                softplus = T.if_then_else(
+-                                    scaled_input > threshold,
+-                                    gate_input,
+-                                    (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
+-                                )
+-                                gate_decay = T.exp(-T.exp(T.cast(A[gate_head * al_strides[0]], "float32")) * softplus)
+-                                gate_beta = 1.0 / (
+-                                    1.0
+-                                    + T.exp(-T.cast(B[token * gb_strides[0] + gate_head * gb_strides[1]], "float32"))
+-                                )
+-                            decay_ub[slot, tid] = gate_decay
+-                            beta_ub[slot, tid] = gate_beta
+-                        if tid < L:
+-                            key_inv_norm = T.alloc_var("float32", init=1.0)
+-                            query_inv_norm = T.alloc_var("float32", init=1.0)
+-                            if begin + tid < end and gate_page > 0 and gate_page < pages:
+-                                key_inv_norm = T.rsqrt(gram_ub[slot, tid, tid] + _NORM_EPS) if normalize else 1.0
+-                                query_inv_norm = (
+-                                    T.rsqrt(gram_ub[slot, _PROBE_CAPACITY + tid, _PROBE_CAPACITY + tid] + _NORM_EPS)
+-                                    if normalize
+-                                    else 1.0
+-                                )
+-                            key_inv_norm_ub[slot, tid] = key_inv_norm
+-                            query_inv_norm_ub[slot, tid] = query_inv_norm
+-                        T.evaluate(T.tvm_storage_sync("shared"))
+-                        r_local = tid // v_width
+-                        v_local = tid % v_width
+-                        h = head * ratio + h_offset + r_local
+-                        v = v_base + v_local
+-                        page_i64 = T.if_then_else(
+-                            active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
+-                        )
+-                        update_weights = T.alloc_local((L,), "float32")
+-                        for z0 in T.unroll(L):
+-                            update_weights[z0] = 0.0
+-                        key_inv_norms = T.alloc_local((L,), "float32")
+-                        cumulative_decay = T.alloc_var("float32", init=1.0)
+-                        for t in T.unroll(L):
+-                            if begin + t < end:
+-                                token = begin + t
+-                                if page_i64 > 0 and page_i64 < pages:
+-                                    decay = decay_ub[slot, r_local * L + t]
+-                                    beta = beta_ub[slot, r_local * L + t]
+-                                    cumulative_decay = cumulative_decay * decay
+-                                    key_inv_norms[t] = key_inv_norm_ub[slot, t]
+-                                    step_query_inv_norm = query_inv_norm_ub[slot, t]
+-                                    prediction = T.alloc_var(
+-                                        "float32",
+-                                        init=cumulative_decay
+-                                        * projection_ub[slot, t, r_local * REPLAY_KEY_OFFSET + v],
++                    if pure_simd_fast:
++                        with T.SimtVF(threads=32):
++                            tid = get_thread_binding(0)
++                            gate_page = T.if_then_else(
++                                active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
++                            )
++                            if tid < L:
++                                gate_head = head * ratio + h_offset
++                                token = begin + tid
++                                gate_decay = T.alloc_var("float32", init=1.0)
++                                gate_beta = T.alloc_var("float32", init=0.0)
++                                key_inv_norm = T.alloc_var("float32", init=1.0)
++                                query_inv_norm = T.alloc_var("float32", init=1.0)
++                                if token < end and gate_page > 0 and gate_page < pages:
++                                    gate_input = T.cast(
++                                        G[token * ga_strides[0] + gate_head * ga_strides[1]], "float32"
++                                    ) + T.cast(Bias[gate_head * bias_strides[0]], "float32")
++                                    scaled_input = gate_input * sp_beta
++                                    softplus = T.if_then_else(
++                                        scaled_input > threshold,
++                                        gate_input,
++                                        (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
+                                     )
+-                                    output = T.alloc_var(
+-                                        "float32",
+-                                        init=cumulative_decay
+-                                        * projection_ub[slot, _PROBE_CAPACITY + t, r_local * REPLAY_KEY_OFFSET + v],
++                                    gate_decay = T.exp(-T.exp(T.cast(A[gate_head * al_strides[0]], "float32")) * softplus)
++                                    gate_beta = 1.0 / (
++                                        1.0
++                                        + T.exp(-T.cast(B[token * gb_strides[0] + gate_head * gb_strides[1]], "float32"))
+                                     )
+-                                    for j in T.unroll(t):
+-                                        update_weights[j] = update_weights[j] * decay
+-                                        prediction = prediction + update_weights[j] * gram_ub[slot, j, t]
+-                                        output = output + update_weights[j] * gram_ub[slot, j, _PROBE_CAPACITY + t]
+-                                    v_val = (
+-                                        T.cast(v_ub[slot, t * heads_per_sid + r_local, v_local], "float32")
+-                                        if use_block_v
+-                                        else T.cast(
+-                                            V[token * vs_strides[0] + h * vs_strides[1] + v * vs_strides[2]], "float32"
+-                                        )
++                                    key_inv_norm = T.rsqrt(gram_ub[slot, tid, tid] + _NORM_EPS) if normalize else 1.0
++                                    query_inv_norm = (
++                                        T.rsqrt(gram_ub[slot, _PROBE_CAPACITY + tid, _PROBE_CAPACITY + tid] + _NORM_EPS)
++                                        if normalize
++                                        else 1.0
++                                    )
++                                decay_ub[slot, tid] = gate_decay
++                                beta_ub[slot, tid] = gate_beta
++                                key_inv_norm_ub[slot, tid] = key_inv_norm
++                                query_inv_norm_ub[slot, tid] = query_inv_norm
++                        simd_verify_head(
++                            projection_ub,
++                            gram_ub,
++                            v_ub,
++                            k_ub,
++                            q_ub,
++                            prev_replay_ub,
++                            decay_ub,
++                            beta_ub,
++                            key_inv_norm_ub,
++                            query_inv_norm_ub,
++                            out_ub,
++                            replay_ub,
++                            slot,
++                            valid_page,
++                            prev_count,
++                            begin,
++                            end,
++                            scale,
++                            L,
++                            has_lazy_commit,
++                        )
++                    else:
++                        with T.SimtVF(threads=vector_threads):
++                            tid = get_thread_binding(0)
++                            gate_page = T.if_then_else(
++                                active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
++                            )
++                            if tid < heads_per_sid * L:
++                                gate_head = head * ratio + h_offset + tid // L
++                                pos = tid % L
++                                token = begin + pos
++                                gate_decay = T.alloc_var("float32", init=1.0)
++                                gate_beta = T.alloc_var("float32", init=0.0)
++                                if token < end and gate_page > 0 and gate_page < pages:
++                                    gate_input = T.cast(
++                                        G[token * ga_strides[0] + gate_head * ga_strides[1]], "float32"
++                                    ) + T.cast(Bias[gate_head * bias_strides[0]], "float32")
++                                    scaled_input = gate_input * sp_beta
++                                    softplus = T.if_then_else(
++                                        scaled_input > threshold,
++                                        gate_input,
++                                        (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
++                                    )
++                                    gate_decay = T.exp(-T.exp(T.cast(A[gate_head * al_strides[0]], "float32")) * softplus)
++                                    gate_beta = 1.0 / (
++                                        1.0
++                                        + T.exp(-T.cast(B[token * gb_strides[0] + gate_head * gb_strides[1]], "float32"))
+                                     )
+-                                    correction = (v_val - prediction * key_inv_norms[t]) * beta
+-                                    update_weights[t] = correction * key_inv_norms[t]
+-                                    output = (
+-                                        (output + update_weights[t] * gram_ub[slot, t, _PROBE_CAPACITY + t])
+-                                        * step_query_inv_norm
+-                                        * scale
++                                decay_ub[slot, tid] = gate_decay
++                                beta_ub[slot, tid] = gate_beta
++                            if tid < L:
++                                key_inv_norm = T.alloc_var("float32", init=1.0)
++                                query_inv_norm = T.alloc_var("float32", init=1.0)
++                                if begin + tid < end and gate_page > 0 and gate_page < pages:
++                                    key_inv_norm = T.rsqrt(gram_ub[slot, tid, tid] + _NORM_EPS) if normalize else 1.0
++                                    query_inv_norm = (
++                                        T.rsqrt(gram_ub[slot, _PROBE_CAPACITY + tid, _PROBE_CAPACITY + tid] + _NORM_EPS)
++                                        if normalize
++                                        else 1.0
+                                     )
+-                                    if use_block_r:
+-                                        replay_ub[slot, r_local * L + t, v_local] = correction
+-                                        replay_ub[slot, r_local * L + t, REPLAY_KEY_OFFSET + v_local] = (
+-                                            T.cast(k_ub[slot, t, v_local], "float32") * key_inv_norms[t]
++                                key_inv_norm_ub[slot, tid] = key_inv_norm
++                                query_inv_norm_ub[slot, tid] = query_inv_norm
++                            T.evaluate(T.tvm_storage_sync("shared"))
++                            r_local = tid // v_width
++                            v_local = tid % v_width
++                            h = head * ratio + h_offset + r_local
++                            v = v_base + v_local
++                            page_i64 = T.if_then_else(
++                                active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0)
++                            )
++                            update_weights = T.alloc_local((L,), "float32")
++                            for z0 in T.unroll(L):
++                                update_weights[z0] = 0.0
++                            key_inv_norms = T.alloc_local((L,), "float32")
++                            cumulative_decay = T.alloc_var("float32", init=1.0)
++                            for t in T.unroll(L):
++                                if begin + t < end:
++                                    token = begin + t
++                                    if page_i64 > 0 and page_i64 < pages:
++                                        decay = decay_ub[slot, r_local * L + t]
++                                        beta = beta_ub[slot, r_local * L + t]
++                                        cumulative_decay = cumulative_decay * decay
++                                        key_inv_norms[t] = key_inv_norm_ub[slot, t]
++                                        step_query_inv_norm = query_inv_norm_ub[slot, t]
++                                        prediction = T.alloc_var(
++                                            "float32",
++                                            init=cumulative_decay
++                                            * projection_ub[slot, t, r_local * REPLAY_KEY_OFFSET + v],
+                                         )
+-                                        if v_local == 0:
+-                                            replay_ub[slot, r_local * L + t, REPLAY_DECAY_OFFSET] = decay
+-                                    else:
+-                                        record = page_i64 * rs_strides[0] + h * rs_strides[1] + t * rs_strides[2]
+-                                        R[record + v * rs_strides[3]] = correction
+-                                        R[record + (REPLAY_KEY_OFFSET + v) * rs_strides[3]] = (
+-                                            T.cast(k_ub[slot, t, v_local], "float32") * key_inv_norms[t]
++                                        output = T.alloc_var(
++                                            "float32",
++                                            init=cumulative_decay
++                                            * projection_ub[slot, _PROBE_CAPACITY + t, r_local * REPLAY_KEY_OFFSET + v],
+                                         )
+-                                        if v == 0:
+-                                            R[record + REPLAY_DECAY_OFFSET * rs_strides[3]] = decay
+-                                    if use_block_out:
+-                                        out_ub[slot, t * heads_per_sid + r_local, v_local] = T.cast(output, "bfloat16")
+-                                    else:
+-                                        Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = (
+-                                            T.cast(output, "bfloat16")
++                                        for j in T.unroll(t):
++                                            update_weights[j] = update_weights[j] * decay
++                                            prediction = prediction + update_weights[j] * gram_ub[slot, j, t]
++                                            output = output + update_weights[j] * gram_ub[slot, j, _PROBE_CAPACITY + t]
++                                        v_val = (
++                                            T.cast(v_ub[slot, t * heads_per_sid + r_local, v_local], "float32")
++                                            if use_block_v
++                                            else T.cast(
++                                                V[token * vs_strides[0] + h * vs_strides[1] + v * vs_strides[2]], "float32"
++                                            )
+                                         )
+-                                else:
+-                                    if use_block_out:
+-                                        out_ub[slot, t * heads_per_sid + r_local, v_local] = T.cast(0.0, "bfloat16")
+-                                    else:
+-                                        Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = (
+-                                            T.cast(0.0, "bfloat16")
++                                        correction = (v_val - prediction * key_inv_norms[t]) * beta
++                                        update_weights[t] = correction * key_inv_norms[t]
++                                        output = (
++                                            (output + update_weights[t] * gram_ub[slot, t, _PROBE_CAPACITY + t])
++                                            * step_query_inv_norm
++                                            * scale
+                                         )
++                                        if use_block_r:
++                                            replay_ub[slot, r_local * L + t, v_local] = correction
++                                            replay_ub[slot, r_local * L + t, REPLAY_KEY_OFFSET + v_local] = (
++                                                T.cast(k_ub[slot, t, v_local], "float32") * key_inv_norms[t]
++                                            )
++                                            if v_local == 0:
++                                                replay_ub[slot, r_local * L + t, REPLAY_DECAY_OFFSET] = decay
++                                        else:
++                                            record = page_i64 * rs_strides[0] + h * rs_strides[1] + t * rs_strides[2]
++                                            R[record + v * rs_strides[3]] = correction
++                                            R[record + (REPLAY_KEY_OFFSET + v) * rs_strides[3]] = (
++                                                T.cast(k_ub[slot, t, v_local], "float32") * key_inv_norms[t]
++                                            )
++                                            if v == 0:
++                                                R[record + REPLAY_DECAY_OFFSET * rs_strides[3]] = decay
++                                        if use_block_out:
++                                            out_ub[slot, t * heads_per_sid + r_local, v_local] = T.cast(output, "bfloat16")
++                                        else:
++                                            Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = (
++                                                T.cast(output, "bfloat16")
++                                            )
++                                    else:
++                                        if use_block_out:
++                                            out_ub[slot, t * heads_per_sid + r_local, v_local] = T.cast(0.0, "bfloat16")
++                                        else:
++                                            Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = (
++                                                T.cast(0.0, "bfloat16")
++                                            )
+ 
+-                    T.ascend_set_flag("V_MTE2", slot)
+                     T.ascend_set_flag("V_MTE3", slot)
+                     T.ascend_wait_flag("V_MTE3", slot)
+                     if use_block_out and active_task:
+@@ -490,11 +809,71 @@ def _make_chunked_verify_jit() -> Any:
+                                         replay_ub[slot, r * L + pos, 0:REPLAY_DIM],
+                                         R[rec_off : rec_off + REPLAY_DIM],
+                                     )
++                    if has_lazy_commit and valid_page and prev_count > 0:
++                        if pure_simd_fast:
++                            h_st = head * ratio + h_offset
++                            s_row0 = (
++                                raw_page * (ss_strides[0] // HEAD_DIM)
++                                + h_st * (ss_strides[1] // HEAD_DIM)
++                            )
++                            T.ascend_wait_flag("MTE3_MTE2", 3)
++                            T.copy(
++                                S[s_row0 + _LAZY_VALUE_TILE : s_row0 + HEAD_DIM, 0:HEAD_DIM],
++                                state_ub[1, 0:_LAZY_VALUE_TILE, 0:HEAD_DIM],
++                            )
++                            T.ascend_set_flag("MTE2_V", 3)
++                            T.ascend_wait_flag("MTE2_V", 2)
++                            lazy_recur_tile(state_ub, prev_replay_ub, 0, slot, 0, prev_count, 0, L)
++                            T.ascend_set_flag("V_MTE3", 2)
++                            T.ascend_wait_flag("V_MTE3", 2)
++                            T.copy(
++                                state_ub[0, 0:_LAZY_VALUE_TILE, 0:HEAD_DIM],
++                                S[s_row0 : s_row0 + _LAZY_VALUE_TILE, 0:HEAD_DIM],
++                            )
++                            T.ascend_set_flag("MTE3_MTE2", 2)
++                            T.ascend_wait_flag("MTE2_V", 3)
++                            lazy_recur_tile(state_ub, prev_replay_ub, 1, slot, 0, prev_count, _LAZY_VALUE_TILE, L)
++                            T.ascend_set_flag("V_MTE3", 3)
++                            T.ascend_wait_flag("V_MTE3", 3)
++                            T.copy(
++                                state_ub[1, 0:_LAZY_VALUE_TILE, 0:HEAD_DIM],
++                                S[s_row0 + _LAZY_VALUE_TILE : s_row0 + HEAD_DIM, 0:HEAD_DIM],
++                            )
++                            T.ascend_set_flag("MTE3_MTE2", 3)
++                        else:
++                            for r in T.serial(heads_per_sid):
++                                h_st = head * ratio + h_offset + r
++                                s_row0 = (
++                                    raw_page * (ss_strides[0] // HEAD_DIM)
++                                    + h_st * (ss_strides[1] // HEAD_DIM)
++                                )
++                                for vt in T.unroll(HEAD_DIM // _LAZY_VALUE_TILE):
++                                    st_slot = vt % DMA_SLOTS
++                                    vbase = vt * _LAZY_VALUE_TILE
++                                    T.ascend_wait_flag("MTE3_MTE2", 2 + st_slot)
++                                    T.copy(
++                                        S[s_row0 + vbase : s_row0 + vbase + _LAZY_VALUE_TILE, 0:HEAD_DIM],
++                                        state_ub[st_slot, 0:_LAZY_VALUE_TILE, 0:HEAD_DIM],
++                                    )
++                                    T.ascend_set_flag("MTE2_V", 2 + st_slot)
++                                    T.ascend_wait_flag("MTE2_V", 2 + st_slot)
++                                    lazy_recur_tile(state_ub, prev_replay_ub, st_slot, slot, r * L, prev_count, vbase, L)
++                                    T.ascend_set_flag("V_MTE3", 2 + st_slot)
++                                    T.ascend_wait_flag("V_MTE3", 2 + st_slot)
++                                    T.copy(
++                                        state_ub[st_slot, 0:_LAZY_VALUE_TILE, 0:HEAD_DIM],
++                                        S[s_row0 + vbase : s_row0 + vbase + _LAZY_VALUE_TILE, 0:HEAD_DIM],
++                                    )
++                                    T.ascend_set_flag("MTE3_MTE2", 2 + st_slot)
++                    T.ascend_set_flag("V_MTE2", slot)
+                     T.ascend_set_flag("MTE3_V", slot)
+ 
+                 for slot in T.unroll(DMA_SLOTS):
+                     T.ascend_wait_flag("MTE3_V", slot)
+                     T.ascend_wait_flag("V_MTE2", slot)
++                if has_lazy_commit:
++                    for st_slot in T.unroll(DMA_SLOTS):
++                        T.ascend_wait_flag("MTE3_MTE2", 2 + st_slot)
+ 
+     return gdn_recoverssm_verify_chunked
+ 
+@@ -539,6 +918,7 @@ class ChunkedVerifyJitKernel(_GDNTileLangJitKernel[ChunkedVerifyKey]):
+                     _PROBE_ROWS,
+                     _PROBE_ROWS,
+                 ),
++                make_tilelang_warmup_tensor(torch.int32, WARMUP_ELEMENTS),
+             ),
+             "rows": 1,
+             "pages": 2,
+@@ -564,6 +944,11 @@ def _verify_workspace(device_index: int, blocks: int, height: int) -> tuple[torc
+     return proj_ws, gram_ws
+ 
+ 
++@lru_cache(maxsize=DEVICE_CACHE_SIZE)
++def _dummy_pending_lens(device_index: int) -> torch.Tensor:
++    return torch.zeros((1,), device=torch.device(f"npu:{device_index}"), dtype=torch.int32)
++
++
+ def prepare(
+     A_log: torch.Tensor,
+     a: torch.Tensor,
+@@ -745,6 +1130,7 @@ def verify(
+     *,
+     cube_block_cap: int = DEFAULT_CUBE_BLOCKS,
+     chunked_kernel: ChunkedVerifyJitKernel | None = None,
++    pending_commit_lens: torch.Tensor | None = None,
+     **kwargs: Any,
+ ) -> torch.Tensor:
+     if cube_block_cap < 1:
+@@ -786,13 +1172,26 @@ def verify(
+         scale,
+         sp_beta,
+         threshold,
++        pending_commit_lens is not None and ((hv // hk) % _SUBCORES) == 0 and rs[1][3] == 1,
+     )
++    if chunked_key.has_lazy_commit:
++        assert pending_commit_lens is not None
++        if (
++            pending_commit_lens.ndim != 1
++            or pending_commit_lens.shape[0] < pages
++            or pending_commit_lens.dtype != torch.int32
++            or pending_commit_lens.device != out.device
++        ):
++            raise ValueError("pending_commit_lens must be contiguous int32[>=pages] on the cache device")
++        pend_tensor = pending_commit_lens.contiguous()
++    else:
++        pend_tensor = _dummy_pending_lens(device_index_for(out))
+     proj_ws, gram_ws = _verify_workspace(device_index_for(out), cube_block_cap, (hv // hk) * HEAD_DIM)
+     # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
+     tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))
+     chunked_kernel(
+         chunked_key,
+-        (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:], proj_ws, gram_ws),
++        (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:], proj_ws, gram_ws, pend_tensor),
+         rows,
+         pages,
+     )

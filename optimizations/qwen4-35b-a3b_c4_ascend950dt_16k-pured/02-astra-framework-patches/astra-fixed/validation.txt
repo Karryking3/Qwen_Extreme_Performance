@@ -1,0 +1,7 @@
+git apply --check, apply, compile and reverse PASS
+112 7177 Counter({161: 3824, 160: 1176}) 803824
+1 0 Counter({0: 2}) 0
+112 10000 Counter({224: 2}) 448
+17 1234 Counter({4: 242, 5: 58}) 1258
+111 4999 Counter({111: 293, 110: 7}) 33293
+parser, launch signature, kernel phase and cumulative quota PASS

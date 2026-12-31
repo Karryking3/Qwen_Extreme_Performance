@@ -1,0 +1,34 @@
+diff --git a/vllm_ascend/attention/gdn_attn_builder.py b/vllm_ascend/attention/gdn_attn_builder.py
+index ebe213c..2b3db27 100644
+--- a/vllm_ascend/attention/gdn_attn_builder.py
++++ b/vllm_ascend/attention/gdn_attn_builder.py
+@@ -1145,7 +1145,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+             non_spec_query_start_loc = query_start_loc
+             num_accepted_tokens = None
+         else:
+-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
++            import os as d5_os
++            static = d5_os.getenv("D5_INDEX") == "1" and num_prefills == 0 and num_decodes == 0
++            if not static:
++                query_lens = query_start_loc[1:] - query_start_loc[:-1]
+             assert spec_sequence_masks_cpu is not None
+ 
+             if num_prefills == 0 and num_decodes == 0:
+@@ -1153,11 +1156,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+                     num_spec_decodes * (self.num_spec + 1),
+                     query_start_loc_cpu[-1].item(),
+                 )
+-                spec_token_indx = torch.arange(
+-                    spec_token_size,
+-                    dtype=torch.int32,
+-                    device=query_start_loc.device,
+-                )
++                cache = static and spec_token_size == 336
++                spec_token_indx = getattr(self, "_d5_range", None) if cache else None
++                if spec_token_indx is None or spec_token_indx.device != query_start_loc.device:
++                    spec_token_indx = torch.arange(spec_token_size, dtype=torch.int32, device=query_start_loc.device)
++                    if cache:
++                        self._d5_range = spec_token_indx
+                 non_spec_token_indx = torch.empty(
+                     0,
+                     dtype=torch.int32,

@@ -1,0 +1,308 @@
+diff --git a/vllm_ascend/attention/gdn.py b/vllm_ascend/attention/gdn.py
+index 466c621..bef6ed4 100644
+--- a/vllm_ascend/attention/gdn.py
++++ b/vllm_ascend/attention/gdn.py
+@@ -1114,6 +1114,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     spec_query_len=self.num_spec + 1,
+                     use_tilelang=use_tilelang,
+                     out=verify_out,
++                    pending_commit_lens=getattr(attn_metadata, "recoverssm_pending_commit_lens", None),
+                 )
+             else:
+                 assert g_spec is not None
+diff --git a/vllm_ascend/attention/gdn_recoverssm_metadata.py b/vllm_ascend/attention/gdn_recoverssm_metadata.py
+index dddc758..884683b 100644
+--- a/vllm_ascend/attention/gdn_recoverssm_metadata.py
++++ b/vllm_ascend/attention/gdn_recoverssm_metadata.py
+@@ -51,6 +51,12 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+         repr=False,
+         compare=False,
+     )
++    recoverssm_pending_commit_lens: torch.Tensor | None = field(
++        default=None,
++        repr=False,
++        compare=False,
++    )
++    recoverssm_can_defer_state: bool = False
+ 
+     def commit_recoverssm_state(
+         self,
+@@ -70,6 +76,7 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+             block_table=commit.block_table,
+             num_computed_tokens=commit.num_computed_tokens,
+             mamba_block_size=commit.block_size,
++            can_defer_state=self.recoverssm_can_defer_state,
+         )
+         if commit.block_table is None:
+             return None
+@@ -183,10 +190,40 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
+                 conv_metadata.cache_indices = base["spec_state_indices_tensor"][:num_rows, 0]
+                 conv_metadata.num_accepted_tokens = base["num_accepted_tokens"][:num_rows]
+ 
++        context = self._get_context() if commit is not None else self._context
++        is_pure_spec = (
++            commit is not None
++            and meta.num_spec_decodes > 0
++            and meta.num_prefills == 0
++            and meta.num_decodes == 0
++        )
++        if context is not None and context.has_pending_state and (self._capturing or not is_pure_spec):
++            context.flush_pending_state()
++        can_defer_state = False
++        pending_lens: torch.Tensor | None = None
++        if context is not None and context.lazy_commit_enabled and is_pure_spec:
++            # Bind the fixed pending_commit_lens address during both capture and replay.
++            pending_lens = context.pending_commit_lens
++            if not self._capturing:
++                if commit.block_table is None:
++                    can_defer_state = True
++                elif (
++                    commit.block_size is not None
++                    and m.seq_lens_cpu is not None
++                    and m.query_start_loc_cpu is not None
++                ):
++                    n_reqs = m.num_reqs if num_actual_reqs is None else num_actual_reqs
++                    q_lens_cpu = m.query_start_loc_cpu[1 : n_reqs + 1] - m.query_start_loc_cpu[:n_reqs]
++                    comp_cpu = (m.seq_lens_cpu[:n_reqs] - q_lens_cpu).clamp_min(0)
++                    bs = int(commit.block_size)
++                    win = int(self.num_spec + 1)
++                    can_defer_state = bool(((comp_cpu + win) // bs == comp_cpu // bs).all())
+         result_meta = AscendGDNRecoverSSMMetadata(
+             **base,
+             recoverssm_commit=commit,
+-            recoverssm_context=(self._get_context() if commit is not None else None),
++            recoverssm_context=(context if commit is not None else None),
++            recoverssm_pending_commit_lens=pending_lens,
++            recoverssm_can_defer_state=can_defer_state,
+         )
+         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+         return result_meta
+diff --git a/vllm_ascend/attention/recoverssm_gdn.py b/vllm_ascend/attention/recoverssm_gdn.py
+index 85ed847..83469a9 100644
+--- a/vllm_ascend/attention/recoverssm_gdn.py
++++ b/vllm_ascend/attention/recoverssm_gdn.py
+@@ -6,6 +6,9 @@ from collections.abc import Sequence
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any
+ 
++import os
++import sys
++
+ import torch
+ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+ 
+@@ -248,6 +251,11 @@ class GDNRecoverSSMCommitContext:
+     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
+     # Prepared tensor views only. The operator resolves kernels at execution.
+     commit_layout: "CommitDescriptors | None" = field(init=False, repr=False, default=None)
++    pending_commit_lens: torch.Tensor = field(init=False, repr=False)
++    lazy_commit_enabled: bool = field(init=False, default=False)
++    _deferred_state: tuple[Any, Any, torch.Tensor, int] | None = field(init=False, repr=False, default=None)
++    _logged_lazy_defer: bool = field(init=False, repr=False, default=False)
++    _logged_lazy_flush: bool = field(init=False, repr=False, default=False)
+ 
+     @classmethod
+     def create(
+@@ -273,8 +281,34 @@ class GDNRecoverSSMCommitContext:
+             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
+         )
+         context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
++        num_pages = layer_caches[0].checkpoint.shape[0]
++        context.pending_commit_lens = torch.zeros(num_pages, dtype=torch.int32, device=device)
++        context.lazy_commit_enabled = (
++            os.environ.get("VLLM_ASCEND_GDN_LAZY_COMMIT", "1") == "1"
++            and context.commit_layout is not None
++            and layer_caches[0].checkpoint.dtype == torch.bfloat16
++        )
+         return context
+ 
++    @property
++    def has_pending_state(self) -> bool:
++        return self._deferred_state is not None
++
++    def flush_pending_state(self) -> None:
++        if self._deferred_state is None:
++            return
++        deferred = self._deferred_state
++        self._deferred_state = None
++        gdn_ops.flush_gdn_pending_state(self, deferred)
++        self.pending_commit_lens.zero_()
++        if not self._logged_lazy_flush:
++            self._logged_lazy_flush = True
++            print(
++                f"[W2B-GDN-LAZY-COMMIT] FLUSHED: batch={deferred[3]} pages={self.pending_commit_lens.shape[0]}",
++                file=sys.stderr,
++                flush=True,
++            )
++
+     def commit(
+         self,
+         num_accepted_tokens: torch.Tensor,
+@@ -285,6 +319,7 @@ class GDNRecoverSSMCommitContext:
+         num_computed_tokens: torch.Tensor | None = None,
+         mamba_block_size: int | None = None,
+         commit_conv: bool = True,
++        can_defer_state: bool = False,
+     ) -> None:
+         """Commit each request's accepted prefix into every bound GDN layer."""
+         if block_table is not None:
+@@ -331,7 +366,8 @@ class GDNRecoverSSMCommitContext:
+         if not batch:
+             return
+ 
+-        gdn_ops.gdn_recoverssm_commit(
++        defer = bool(can_defer_state and self.lazy_commit_enabled)
++        deferred = gdn_ops.gdn_recoverssm_commit(
+             self,
+             num_accepted_tokens,
+             state_indices,
+@@ -341,7 +377,29 @@ class GDNRecoverSSMCommitContext:
+             num_computed_tokens=num_computed_tokens,
+             mamba_block_size=mamba_block_size,
+             commit_conv=commit_conv,
++            defer_state=defer,
+         )
++        # Clear previous step's pending marks (including any finished/evicted pages)
++        # before publishing this step's deferred commit lengths.
++        if self.lazy_commit_enabled:
++            self.pending_commit_lens.zero_()
++        if deferred is not None:
++            self._deferred_state = deferred
++            ids_i64 = state_indices[:batch].to(torch.int64)
++            safe_ids = torch.where(
++                (ids_i64 > 0) & (ids_i64 < self.pending_commit_lens.shape[0]), ids_i64, 0
++            )
++            self.pending_commit_lens.scatter_(0, safe_ids, self.commit_plan.commit_lens[:batch])
++            self.pending_commit_lens[0] = 0
++            if not self._logged_lazy_defer:
++                self._logged_lazy_defer = True
++                print(
++                    f"[W2B-GDN-LAZY-COMMIT] DEFERRED: batch={batch} pages={self.pending_commit_lens.shape[0]}",
++                    file=sys.stderr,
++                    flush=True,
++                )
++        else:
++            self._deferred_state = None
+ 
+ 
+ def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
+diff --git a/vllm_ascend/ops/tilelang/gdn_recoverssm/commit.py b/vllm_ascend/ops/tilelang/gdn_recoverssm/commit.py
+index f1f1bb1..c420384 100644
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm/commit.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm/commit.py
+@@ -724,7 +724,8 @@ def commit(
+     state_jit: StateCommitJitKernel | None = None,
+     compact_jit: CompactJitKernel | None = None,
+     generic_jit: GenericCommitJitKernel | None = None,
+-) -> None:
++    defer_state: bool = False,
++) -> tuple[Any, Any, torch.Tensor, int] | None:
+     batch = indices.numel()
+     if not batch:
+         return
+@@ -820,10 +821,29 @@ def commit(
+     )
+     if isinstance(state_key, GenericCommitKey):
+         generic_jit(state_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
+-        return
++        return None
+     if compact_key is not None:
+         compact_jit(compact_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
++    if defer_state:
++        return (state_jit, state_key, flat_inputs[1].clone(), batch)
+     state_jit(state_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
++    return None
++
++
++def flush_deferred_state(
++    descriptors: CommitDescriptors,
++    deferred: tuple[Any, Any, torch.Tensor, int],
++) -> None:
++    state_jit, state_key, saved_ids, batch = deferred
++    state_jit(
++        state_key,
++        descriptors.state_table,
++        descriptors.conv_table,
++        saved_ids,
++        descriptors.plan,
++        batch,
++        descriptors.pages,
++    )
+ 
+ 
+ def prepare_commit(
+diff --git a/vllm_ascend/ops/tilelang/gdn_recoverssm_adapter.py b/vllm_ascend/ops/tilelang/gdn_recoverssm_adapter.py
+index 0810b01..836c4dd 100644
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm_adapter.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm_adapter.py
+@@ -218,14 +218,18 @@ def gdn_recoverssm_verify(
+     use_qk_l2norm_in_kernel: bool = True,
+     use_tilelang: bool,
+     out: torch.Tensor | None = None,
++    pending_commit_lens: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
+     kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
+     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
+         out = None
+-    if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
++    use_chunked = kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len)
++    if use_chunked:
+         verify = kernels.verify
+     else:
++        if pending_commit_lens is not None:
++            raise RuntimeError("GDN lazy commit requires TileLang chunked verify")
+         verify = _triton_recurrent_verify
+         if out is None and kernels is not None:
+             # Match the zero padding of a newly allocated Chunked output.
+@@ -248,6 +252,7 @@ def gdn_recoverssm_verify(
+         softplus_threshold=softplus_threshold,
+         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+         out=out,
++        **({"pending_commit_lens": pending_commit_lens} if use_chunked else {}),
+     )
+ 
+ 
+@@ -287,14 +292,15 @@ def gdn_recoverssm_commit(
+     num_computed_tokens: torch.Tensor | None,
+     mamba_block_size: int | None,
+     commit_conv: bool,
+-) -> None:
++    defer_state: bool = False,
++) -> tuple[Any, Any, torch.Tensor, int] | None:
+     """Commit one scheduled group using the same sampler and alignment metadata."""
+     reference = context.layer_caches[0]
+     if context.commit_layout is not None:
+         kernels = _resolve_ops(reference.checkpoint, reference.num_key_heads, context.spec_query_len)
+         if kernels is None:
+             raise RuntimeError("GDN backend changed after cache preparation")
+-        kernels.commit(
++        return kernels.commit(
+             context.commit_layout,
+             num_accepted_tokens,
+             state_indices,
+@@ -304,8 +310,8 @@ def gdn_recoverssm_commit(
+             computed=num_computed_tokens,
+             block_size=mamba_block_size,
+             commit_conv=commit_conv,
++            defer_state=defer_state,
+         )
+-        return
+     plan = context.commit_plan
+     align_mode = block_table is not None
+     # 1. Resolve accepted lengths and both destinations once per request.
+@@ -357,3 +363,14 @@ def gdn_recoverssm_commit(
+         spec_query_len=context.spec_query_len,
+         align_mode=align_mode,
+     )
++
++
++def flush_gdn_pending_state(
++    context: GDNRecoverSSMCommitContext,
++    deferred: tuple[Any, Any, torch.Tensor, int],
++) -> None:
++    """Flush deferred GDN state commit across all bound layers."""
++    if context.commit_layout is None:
++        return
++    from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import flush_deferred_state
++    flush_deferred_state(context.commit_layout, deferred)

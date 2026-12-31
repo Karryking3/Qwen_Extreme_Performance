@@ -1,0 +1,21 @@
+diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+index 2ecdb57..d990058 100644
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -2458,7 +2458,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+ 
+         if use_mxfp8 and self.head_dim != MXFP8_HEAD_DIM:
+             raise ValueError(f"QSA MXFP8 GBSA requires head_dim={MXFP8_HEAD_DIM}")
+-        if not use_pcp:
++        budget = os.getenv("A11_DRAFT_QSA_TOPK", "0")
++        if self.is_mtp_qsa and budget != "0":
++            if budget not in ("512", "1024") or not use_mxfp4 or use_pcp or not use_qsa_hotpath():
++                raise ValueError("A11 draft budget requires C4 compact QSA and 512/1024 tokens")
++            self.indexer.token_topk = int(budget)
++            self.topk_indices_buffer = self.topk_indices_buffer.new_empty(
++                (self.topk_indices_buffer.shape[0], self.indexer.output_width))
++            print("A11_DRAFT_QSA", prefix, budget, self.indexer.output_width, flush=True)
++        elif not use_pcp:
+             share_topk_buffer(self)
+ 
+         if kv_format.is_mx:

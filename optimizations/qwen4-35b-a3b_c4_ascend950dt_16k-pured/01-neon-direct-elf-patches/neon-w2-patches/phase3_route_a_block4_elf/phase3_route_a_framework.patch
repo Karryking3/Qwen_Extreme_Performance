@@ -1,0 +1,115 @@
+diff -ruN a/vllm_ascend/models/qwen4_exp/gbsa.py b/vllm_ascend/models/qwen4_exp/gbsa.py
+--- a/vllm_ascend/models/qwen4_exp/gbsa.py	2026-12-28 11:40:24
++++ b/vllm_ascend/models/qwen4_exp/gbsa.py	2026-12-29 00:20:15
+@@ -1,6 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8 / MXFP4 / INT8)."""
+ 
++import os
++import sys
++
+ import torch
+ 
+ from vllm_ascend.ops.gbsa import (
+@@ -61,6 +64,45 @@
+         return output
+     if is_int8:
+         block_table = block_table[: seq_lens.shape[0]]
++    if (
++        not is_int8
++        and os.environ.get("VLLM_ASCEND_QSA_BLOCK4_ELF", "0") == "1"
++        and os.environ.get("VLLM_ASCEND_QSA_BLOCK4_ROLE", "").upper() == "D"
++        and key_cache.dtype == torch.uint8
++        and q_scale is not None
++        and k_scale is not None
++        and v_scale is not None
++        and query.shape[1] == 16
++        and key_cache.shape[1:] == (2, 128, 128)
++        and block_table.shape[0] <= 112
++        and (max_query_len is None or max_query_len <= 4)
++        and query.shape[0] <= 336
++    ):
++        from vllm_ascend.ops.triton.qwen4_exp.route_a_runtime import run_qsa_block4_elf_decode
++
++        if not getattr(qsa_gbsa_attention, "_logged_route_a_hit", False):
++            qsa_gbsa_attention._logged_route_a_hit = True
++            print(
++                f"[ROUTE_A_BLOCK4_ELF] HIT Tq={query.shape[0]} B={block_table.shape[0]} "
++                f"pages={key_cache.shape[0]} max_q={max_query_len}",
++                file=sys.stderr,
++                flush=True,
++            )
++        k_scale_u8 = k_scale.view(torch.uint8).reshape(key_cache.shape[0], 2, 128, 8)
++        return run_qsa_block4_elf_decode(
++            query,
++            q_scale,
++            key_cache,
++            value_cache,
++            k_scale_u8,
++            v_scale,
++            compact_indices,
++            logical_positions,
++            seq_lens,
++            block_table,
++            output,
++            query_start_loc=query_start_loc,
++        )
+     # The table width counts logical kernel pages; pool rows also include
+     # packed gaps and therefore do not describe the sequence-length bound.
+     logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
+diff -ruN a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+--- a/vllm_ascend/models/qwen4_exp/qsa.py	2026-12-28 11:40:24
++++ b/vllm_ascend/models/qwen4_exp/qsa.py	2026-12-29 00:20:15
+@@ -23,6 +23,8 @@
+ from dataclasses import replace
+ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
+ 
++import os
++
+ import torch
+ from torch import nn
+ from vllm.config import CUDAGraphMode, VllmConfig
+@@ -1210,6 +1212,24 @@
+             return
+         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
+         if kv_format is QSAKVCacheFormat.MXFP4_C4:
++            if (
++                is_hnd
++                and os.environ.get("VLLM_ASCEND_QSA_BLOCK4_ELF", "0") == "1"
++                and os.environ.get("VLLM_ASCEND_QSA_BLOCK4_ROLE", "").upper() == "D"
++                and key.shape[-1] == 256
++            ):
++                from vllm_ascend.ops.triton.qwen4_exp.route_a_runtime import store_qsa_mxfp4_kv_block4
++
++                store_qsa_mxfp4_kv_block4(
++                    key,
++                    value,
++                    layer.v_cache_scale_reciprocal,
++                    key_cache,
++                    value_cache,
++                    kv_cache[2],
++                    slot_mapping,
++                )
++                return
+             store_qsa_mxfp4_kv(
+                 key,
+                 value,
+@@ -3107,6 +3127,18 @@
+             # Upstream compact_topk_indices still gathers the original row IDs.
+             # The destination can overlap the compact prefix used by GBSA.
+             self.topk_indices_buffer.index_copy_(0, select_rows, selected.clone())
++        if (
++            os.environ.get("VLLM_ASCEND_QSA_BLOCK4_ELF", "0") == "1"
++            and os.environ.get("VLLM_ASCEND_QSA_BLOCK4_ROLE", "").upper() == "P"
++            and isinstance(self.kv_cache, (list, tuple))
++            and len(self.kv_cache) >= 3
++            and self.kv_cache[0].dtype == torch.uint8
++            and self.kv_cache[0].ndim == 4
++            and self.kv_cache[0].shape[2:] == (128, 128)
++        ):
++            from vllm_ascend.ops.triton.qwen4_exp.route_a_runtime import repack_k_cache_hnd_to_block4_
++
++            repack_k_cache_hnd_to_block4_(self.kv_cache[0], main_metadata.slot_mapping)
+         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+ 
+ 

@@ -1,0 +1,104 @@
+diff --git a/vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py b/vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py
+index efd5c83..11ae21d 100644
+--- a/vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py
++++ b/vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py
+@@ -373,6 +373,72 @@ def _probabilistic_rejection_kernel(
+     tl.store(draft_rejected_logsumexp_ptr + req_idx, draft_lse)
+ 
+ 
++_D5_FUSED = os.getenv("D5_RESAMPLE_FUSED") == "1"
++
++
++@triton.jit
++def _selected_lse(ptr, width, scale, DRAFT: tl.constexpr, BLOCK: tl.constexpr, PAD: tl.constexpr):
++    # Preserve the original 8192-lane reductions and padded 32-block LSE.
++    lanes = tl.arange(0, BLOCK)
++    blocks = tl.arange(0, PAD)
++    maxima = tl.full((PAD,), float("-inf"), tl.float32)
++    masses = tl.full((PAD,), 0.0, tl.float32)
++    for j in range(tl.cdiv(width, BLOCK)):
++        k = j * BLOCK + lanes
++        x = tl.load(ptr + k, k < width, float("-inf")).to(tl.float32)
++        if DRAFT:
++            x = x / scale
++        peak = tl.max(x, 0)
++        mass = tl.where(peak > float("-inf"), tl.sum(tl.exp(x - peak), 0), 0.0)
++        maxima = tl.where(blocks == j, peak, maxima)
++        masses = tl.where(blocks == j, mass, masses)
++    peak = tl.max(maxima, 0)
++    return peak + tl.log(tl.sum(masses * tl.exp(maxima - peak), 0))
++
++
++@triton.jit
++def _fixed_resample_plan(sampled, counts, lse, logits, stride, drafts, offsets, mapping, temperature,
++                         phase_ptr, draft_ptr, ds0, ds1, draft_temp, draft_lse,
++                         HAS_DRAFT: tl.constexpr, RATE: tl.constexpr, WIDTH: tl.constexpr):
++    r = tl.program_id(0)
++    start = tl.load(offsets + r).to(tl.int64)
++    end = tl.load(offsets + r + 1)
++    phase = tl.load(phase_ptr + r)
++    offset = r * 10000 // tl.num_programs(0)
++    quota = ((phase + offset) % 10000 + 2 * RATE) // 10000
++    tl.store(phase_ptr + r, (phase + 2 * RATE) % 10000)
++    first = tl.load(drafts + start + 1, start + 1 < end, -1)
++    second = tl.load(drafts + start + 2, start + 2 < end, -1)
++    take1 = (first >= 0) & (quota >= 1)
++    take2 = take1 & (second >= 0) & (quota == 2)
++    step = take1.to(tl.int32) + take2.to(tl.int32)
++    tl.store(counts + r, step)
++    tl.store(sampled + r * 3, first, take1)
++    tl.store(sampled + r * 3 + 1, second, take2)
++    # Bonus and placeholder rows are reduced directly by _resample_kernel.
++    # Valid residuals need the same global LSE before exponentiation.
++    if start + step < end - 1:
++        row = logits + (start + step) * stride
++        if tl.load(temperature + tl.load(mapping + r)) == 0.0:
++            best = tl.full((), float("-inf"), tl.float32)
++            token = tl.full((), 0, tl.int32)
++            for j in range(tl.cdiv(WIDTH, 8192)):
++                ids = j * 8192 + tl.arange(0, 8192)
++                x = tl.load(row + ids, ids < WIDTH, float("-inf")).to(tl.float32)
++                maximum, index = tl.max(x, axis=0, return_indices=True)
++                token = tl.where(maximum > best, j * 8192 + index.to(tl.int32), token)
++                best = tl.maximum(best, maximum)
++            tl.store(sampled + r * 3 + step, token)
++        else:
++            if tl.where(step == 0, first, second) >= 0:
++                tl.store(lse + r, _selected_lse(row, WIDTH, 1.0, False, 8192, 32))
++                if HAS_DRAFT:
++                    idx = tl.load(mapping + r).to(tl.int64)
++                    d = draft_ptr + idx * ds0 + step * ds1
++                    t = tl.load(draft_temp + idx).to(tl.float32)
++                    tl.store(draft_lse + r, _selected_lse(d, WIDTH, t, True, 8192, 32))
++
++
+ def rejection_sample(
+     # [num_logits, V]
+     target_logits: torch.Tensor,
+@@ -496,6 +562,26 @@ def rejection_sample(
+     draft_vocab_args = (draft_vocab_size,)
+     draft_temp_kwargs = {"draft_temp_ptr": draft_temperature}
+ 
++    if (_D5_FUSED and phase is not None and not use_entropy_verify
++            and draft_vocab_size == vocab_size and draft_logits.stride(-1) == 1
++            and vocab_size == 248320 and num_reqs == 112 and num_logits == 336
++            and target_logits.stride(-1) == 1):
++        sampled = draft_sampled.new_empty((num_reqs, 3), dtype=torch.int64)
++        counts = sampled.new_empty(num_reqs, dtype=torch.int32)
++        lse = target_logits.new_empty(num_reqs, dtype=torch.float32)
++        d_lse = torch.empty_like(lse)
++        _fixed_resample_plan[(num_reqs,)](
++            sampled, counts, lse, target_logits, target_logits.stride(0), draft_sampled,
++            cu_num_logits, idx_mapping, temperature, phase, draft_logits,
++            draft_logits.stride(0), draft_logits.stride(1), draft_temperature, d_lse,
++            has_draft_logits, _FIXED_BPS, vocab_size,
++            has_auto_blockify_blacklist_op=True, num_warps=1,
++        )
++        resample(sampled, counts, target_logits, lse, draft_logits, d_lse,
++                 cu_num_logits, expanded_idx_mapping, draft_sampled, temperature, seed,
++                 pos, has_draft_logits=has_draft_logits, draft_temperature=draft_temperature)
++        return sampled, counts
++
+     # Compute the block-level logits stats, such as target argmax
+     # (for greedy requests), and target max + softmax exponential
+     # (for non-greedy requests).

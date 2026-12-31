@@ -1,0 +1,3 @@
+7 patch combinations apply/compile/reverse PASS
+625 full steps, 100478/140000 accepted + placeholder test PASS; NPU untested
+64 replay mapping checks PASS

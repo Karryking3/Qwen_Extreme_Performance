@@ -1,0 +1,2 @@
+0eddd50eb145d66830df2df49c0c57e6a7cdeec75402f0d841637bff64f70103  vllm_ascend/quantization/methods/w4a4/w4a4_mxfp4.py
+cc2d94d9c8af1c642165d78dfe0e02b089d9eb4783c843b2aeab29902207d6f9  vllm_ascend/ops/triton/qwen4_exp/mxfp4.py

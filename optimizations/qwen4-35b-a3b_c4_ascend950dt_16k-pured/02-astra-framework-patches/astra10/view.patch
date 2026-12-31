@@ -1,0 +1,17 @@
+diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+index 9d898c6..2ecdb57 100644
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -2783,7 +2783,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+             mrope_section=list(self.rotary_emb.mrope_section),
+             rope_dim=self.rotary_emb.rotary_dim,
+             index_projection=index_projection,
+-            planar_kv=layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8,
++            planar_kv=layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8 or (
++                os.getenv("A10_VIEW") == "1" and getattr(self.indexer, "use_qli_read64", False)
++                and not self.indexer.qli_read64_prefill and projection.shape[0] == 336
++                and layer_kv_format(self) is QSAKVCacheFormat.MXFP4_C4
++            ),
+             write_index_payload=self._write_index_payload,
+         )
+ 

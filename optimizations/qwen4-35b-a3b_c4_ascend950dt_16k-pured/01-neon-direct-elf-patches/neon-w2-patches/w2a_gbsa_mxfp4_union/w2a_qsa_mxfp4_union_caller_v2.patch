@@ -1,0 +1,645 @@
+diff --git a/vllm_ascend/models/qwen4_exp/gbsa.py b/vllm_ascend/models/qwen4_exp/gbsa.py
+index 8119b2e..ea56d50 100644
+--- a/vllm_ascend/models/qwen4_exp/gbsa.py
++++ b/vllm_ascend/models/qwen4_exp/gbsa.py
+@@ -1,6 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8 / MXFP4 / INT8)."""
+ 
++import os
++import sys
++
+ import torch
+ 
+ from vllm_ascend.ops.gbsa import (
+@@ -9,6 +12,11 @@ from vllm_ascend.ops.gbsa import (
+     generic_block_sparse_attention_metadata,
+ )
+ from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
++from vllm_ascend.ops.triton.qwen4_exp.gbsa_union_dedup import (
++    UNION_MAX_CAPACITY_Q3,
++    _MAX_PHYS_ORDER_PAGES,
++    prepare_qsa_mxfp4_union_inputs,
++)
+ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+     GBSA_COMPRESS_RATIO,
+     GBSA_PAGE_SIZE,
+@@ -24,6 +32,63 @@ C8_PROBABILITY_QUANT_SCALE = 127.0
+ # The reused native library may expose the out variant before the Python
+ # wrapper gains its keyword. Both ABIs must support it; decide outside capture.
+ _GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
++_LOGGED_MXFP4_UNION_HIT = False
++_LOGGED_MXFP4_UNION_MISS = False
++_UNION_METADATA_CACHE: dict[tuple[object, ...], torch.Tensor] = {}
++
++
++def _get_cached_mxfp4_union_metadata(
++    device: torch.device,
++    num_requests: int,
++    u_q: int,
++    num_heads: int,
++    num_kv_heads: int,
++    head_dim: int,
++    layout_kv: str,
++    max_seqlen_kv: int,
++) -> torch.Tensor:
++    """Cache constant INT32[1024] Union metadata (mask_mode=3 has FD disabled)."""
++    key = (
++        device.index if device.index is not None else 0,
++        num_requests,
++        u_q,
++        num_heads,
++        num_kv_heads,
++        head_dim,
++        layout_kv,
++        max_seqlen_kv,
++    )
++    cached = _UNION_METADATA_CACHE.get(key)
++    if cached is not None:
++        return cached
++    dummy_idx = torch.zeros((num_kv_heads, num_requests, UNION_MAX_CAPACITY_Q3), dtype=torch.int32, device=device)
++    dummy_cnt = torch.full((num_kv_heads, num_requests), UNION_MAX_CAPACITY_Q3, dtype=torch.int32, device=device)
++    dummy_cu_q = torch.arange(0, num_requests * u_q + 1, u_q, dtype=torch.int64, device=device)
++    dummy_used_q = torch.full((num_requests,), u_q, dtype=torch.int32, device=device)
++    dummy_kv = torch.full((num_requests,), max_seqlen_kv, dtype=torch.int32, device=device)
++    meta = generic_block_sparse_attention_metadata(
++        dummy_idx,
++        dummy_cnt,
++        num_heads,
++        num_kv_heads,
++        head_dim,
++        [u_q, GBSA_COMPRESS_RATIO],
++        max_seqlen_q=u_q,
++        max_seqlen_kv=max_seqlen_kv,
++        seqused_q=dummy_used_q,
++        cu_seqlens_q=dummy_cu_q,
++        seqused_kv=dummy_kv,
++        layout_q="TND",
++        layout_kv=layout_kv,
++        layout_sparse_pattern=4,
++        mask_mode=3,
++        quant_mode=GBSAQuantMode.FP4_E2M1_DYNAMIC_CX,
++        softmax_precision=0,
++        residual_block_mode=0,
++        is_consistent_topk=False,
++    )
++    _UNION_METADATA_CACHE[key] = meta
++    return meta
+ 
+ 
+ def qsa_gbsa_attention(
+@@ -183,23 +248,83 @@ def qsa_gbsa_attention(
+     ):
+         fused_used_q = torch.empty_like(seq_lens, memory_format=torch.contiguous_format)
+         used_q = fused_used_q
+-    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
+-        compact_indices,
+-        logical_positions,
+-        seq_lens,
+-        token_to_req,
+-        block_table,
+-        num_kv_heads,
+-        query_start_loc,
+-        used_q_out=fused_used_q,
+-        saved_row_lengths=saved_row_lengths,
++    global _LOGGED_MXFP4_UNION_HIT, _LOGGED_MXFP4_UNION_MISS
++    use_mxfp4_union = (
++        os.environ.get("VLLM_ASCEND_QSA_MXFP4_UNION", "1") == "1"
++        and quant_mode == GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
++        and query_start_loc is not None
++        and not saved_row_lengths
++        and effective_max_query_len in (2, 3)
++        and query.shape[0] == block_table.shape[0] * effective_max_query_len
++        and (query.shape[1] // num_kv_heads) * effective_max_query_len <= 32
++    )
++    use_phys_order = (
++        os.environ.get("VLLM_ASCEND_QSA_MXFP4_UNION_PHYS_ORDER", "1") == "1"
++        and key_cache.shape[0] <= _MAX_PHYS_ORDER_PAGES
+     )
+-    # FULL graph slots can reserve more queries than a padded request has KV.
+-    # Keep storage offsets for indexing and pass the usable causal span separately.
+-    if query_start_loc is None:
+-        used_q = None
+-    elif used_q is None and quant_mode != GBSAQuantMode.NO_QUANT:
+-        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
++    if use_mxfp4_union and not _LOGGED_MXFP4_UNION_HIT:
++        _LOGGED_MXFP4_UNION_HIT = True
++        print(
++            f"[W2A-MXFP4-UNION-V2] HIT: q_rows={query.shape[0]} reqs={block_table.shape[0]} "
++            f"u_q={effective_max_query_len} q_heads={query.shape[1]} kv_heads={num_kv_heads} "
++            f"phys_order={use_phys_order} kv_pages={key_cache.shape[0]} cached_meta=True",
++            file=sys.stderr,
++            flush=True,
++        )
++    elif (
++        not use_mxfp4_union
++        and not _LOGGED_MXFP4_UNION_MISS
++        and quant_mode == GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
++        and effective_max_query_len >= 2
++    ):
++        _LOGGED_MXFP4_UNION_MISS = True
++        print(
++            f"[W2A-MXFP4-UNION-V2] MISS: q_rows={query.shape[0]} reqs={block_table.shape[0]} "
++            f"u_q={effective_max_query_len} cu_q={query_start_loc is not None} "
++            f"saved_row_len={saved_row_lengths} q_heads={query.shape[1]} kv_heads={num_kv_heads}",
++            file=sys.stderr,
++            flush=True,
++        )
++    exact_mask = None
++    if use_mxfp4_union:
++        sparse_idx, sparse_count, exact_mask, q_scale = prepare_qsa_mxfp4_union_inputs(
++            compact_indices,
++            logical_positions,
++            seq_lens,
++            block_table,
++            num_kv_heads,
++            effective_max_query_len,
++            q_scale,
++            use_phys_order=use_phys_order,
++        )
++        kv_lengths = seq_lens
++        cu_q = query_start_loc
++        page_table = block_table
++        block_shape = [effective_max_query_len, GBSA_COMPRESS_RATIO]
++        mask_mode = 3
++        residual_block_mode = 0
++        used_q = kv_lengths.clamp_max(effective_max_query_len)
++    else:
++        sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
++            compact_indices,
++            logical_positions,
++            seq_lens,
++            token_to_req,
++            block_table,
++            num_kv_heads,
++            query_start_loc,
++            used_q_out=fused_used_q,
++            saved_row_lengths=saved_row_lengths,
++        )
++        # FULL graph slots can reserve more queries than a padded request has KV.
++        # Keep storage offsets for indexing and pass the usable causal span separately.
++        if query_start_loc is None:
++            used_q = None
++        elif used_q is None and quant_mode != GBSAQuantMode.NO_QUANT:
++            used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
++        block_shape = [1, GBSA_COMPRESS_RATIO]
++        mask_mode = 1
++        residual_block_mode = 1
+     common = dict(
+         seqused_q=used_q,
+         cu_seqlens_q=cu_q,
+@@ -207,17 +332,29 @@ def qsa_gbsa_attention(
+         layout_q="TND",
+         layout_kv=layout_kv,
+         layout_sparse_pattern=4,
+-        mask_mode=1,
++        mask_mode=mask_mode,
+         quant_mode=quant_mode,
+         softmax_precision=0,
+-        residual_block_mode=1,
++        residual_block_mode=residual_block_mode,
+         is_consistent_topk=False,
+     )
+     if is_int8:
+         q_input, q_scale = quantize_qsa_query(query)
+     else:
+         q_input = query.contiguous()
+-    metadata = prepared_metadata
++    if use_mxfp4_union:
++        metadata = _get_cached_mxfp4_union_metadata(
++            query.device,
++            block_table.shape[0],
++            effective_max_query_len,
++            q_input.shape[1],
++            num_kv_heads,
++            head_dim,
++            layout_kv,
++            int(logical_max_seqlen_kv),
++        )
++    else:
++        metadata = prepared_metadata
+     if metadata is None:
+         metadata = generic_block_sparse_attention_metadata(
+             sparse_idx,
+@@ -225,7 +362,7 @@ def qsa_gbsa_attention(
+             q_input.shape[1],
+             num_kv_heads,
+             head_dim,
+-            [1, GBSA_COMPRESS_RATIO],
++            block_shape,
+             max_seqlen_q=effective_max_query_len,
+             max_seqlen_kv=int(logical_max_seqlen_kv),
+             **common,
+@@ -237,13 +374,14 @@ def qsa_gbsa_attention(
+         and hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
+     )
+     output_args = {"out": output} if use_direct_output else {}
++    attn_mask_args = {"attn_mask": exact_mask} if exact_mask is not None else {}
+     result, _ = generic_block_sparse_attention(
+         q_input,
+         key_cache,
+         value_cache,
+         sparse_idx,
+         sparse_count,
+-        [1, GBSA_COMPRESS_RATIO],
++        block_shape,
+         metadata=metadata,
+         q_dequant_scale=q_scale,
+         k_dequant_scale=k_scale,
+@@ -252,6 +390,7 @@ def qsa_gbsa_attention(
+         attention_out_dtype=output.dtype if q_scale is not None else None,
+         block_table=page_table,
+         softmax_scale=head_dim**-0.5,
++        **attn_mask_args,
+         **output_args,
+         **common,
+     )
+diff --git a/vllm_ascend/models/qwen4_exp/input_adapter.py b/vllm_ascend/models/qwen4_exp/input_adapter.py
+index a1c5de8..368c29d 100644
+--- a/vllm_ascend/models/qwen4_exp/input_adapter.py
++++ b/vllm_ascend/models/qwen4_exp/input_adapter.py
+@@ -15,6 +15,8 @@ import math
+ from collections.abc import Iterable
+ from typing import Any
+ 
++import os
++
+ import torch
+ 
+ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+@@ -585,6 +587,18 @@ class Qwen4ExpPreparedInputAdapter:
+         max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
+         # Match dispatch even when target and draft bind different cache layouts.
+         num_kv_heads, layout_kv = resolve_qsa_kv_layout(layer.kv_cache[0])
++        if (
++            os.environ.get("VLLM_ASCEND_QSA_MXFP4_UNION", "1") == "1"
++            and kv_format is QSAKVCacheFormat.MXFP4_C4
++            and request_layout
++            and max_query_len in (2, 3)
++            and rows == requests * max_query_len
++            and (int(layer.num_heads) // num_kv_heads) * max_query_len <= 32
++        ):
++            if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
++                graph_cu_q.copy_(graph_offsets)
++            setattr(main, field, None)
++            return
+         signature = (
+             field,
+             layout_kv,
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/gbsa_union_dedup.py b/vllm_ascend/ops/triton/qwen4_exp/gbsa_union_dedup.py
+new file mode 100644
+index 0000000..22843ac
+--- /dev/null
++++ b/vllm_ascend/ops/triton/qwen4_exp/gbsa_union_dedup.py
+@@ -0,0 +1,351 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Device-side zero-sync 3-Query Union deduplication with physical-page ordering and workspace reuse."""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import tl, triton
++
++from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
++
++# Upper bound for U_Q <= 3, topK = 512 (+1 residual block per query): 3 * 513 = 1539 <= 1540.
++UNION_MAX_CAPACITY_Q3 = 1540
++_SORT_BLOCK = 2048
++_SORT_NORMAL_BIAS = 0x00800000  # Smallest normal FP32 bit pattern; strictly order-preserving.
++_SORT_INVALID_BITS = 0x7F000000  # Large finite FP32 sentinel; places invalid slots last.
++# Max physical page ID for phys_blk * 1540 + lane_id < (0x7F000000 - 0x00800000):
++# floor(2,122,317,824 / 1540) // 32 = 43,066 pages (>5.5M tokens/card).
++_MAX_PHYS_ORDER_PAGES = 43000
++
++_UNION_WORKSPACE_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, ...]] = {}
++
++
++def _get_union_workspace(
++    device: torch.device, num_requests: int, num_kv_heads: int
++) -> tuple[torch.Tensor, ...]:
++    key = (device.index if device.index is not None else 0, num_requests, num_kv_heads)
++    ws = _UNION_WORKSPACE_CACHE.get(key)
++    if ws is None:
++        sorted_key = torch.empty((num_requests, _SORT_BLOCK), dtype=torch.int32, device=device)
++        sorted_blk = torch.empty((num_requests, _SORT_BLOCK), dtype=torch.int32, device=device)
++        sorted_bit = torch.empty((num_requests, _SORT_BLOCK), dtype=torch.int32, device=device)
++        vis_buf = torch.empty((num_requests, 4), dtype=torch.int32, device=device)
++        union_indices = torch.empty((num_kv_heads, num_requests, UNION_MAX_CAPACITY_Q3), dtype=torch.int32, device=device)
++        union_count = torch.empty((num_kv_heads, num_requests), dtype=torch.int32, device=device)
++        exact_mask = torch.empty(
++            (num_kv_heads, num_requests, UNION_MAX_CAPACITY_Q3 * GBSA_COMPRESS_RATIO),
++            dtype=torch.int32,
++            device=device,
++        )
++        ws = (sorted_key, sorted_blk, sorted_bit, vis_buf, union_indices, union_count, exact_mask)
++        _UNION_WORKSPACE_CACHE[key] = ws
++    return ws
++
++
++@triton.jit
++def _qsa_union_sort_q3_kernel(
++    compact_indices,
++    logical_positions,
++    seq_lens,
++    block_table,
++    sorted_key_out,
++    sorted_blk_out,
++    sorted_bit_out,
++    vis_out,
++    indices_row_stride,
++    indices_col_stride,
++    pos_stride,
++    len_stride,
++    bt_row_stride,
++    bt_col_stride,
++    bt_num_cols,
++    num_requests,
++    U_Q: tl.constexpr,
++    GROUPS: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    SORT_BLOCK: tl.constexpr,
++    SORT_NORMAL_BIAS: tl.constexpr,
++    SORT_INVALID_BITS: tl.constexpr,
++    USE_PHYS_ORDER: tl.constexpr,
++):
++    """Pass 1: compute per-slot visible lengths, sort by physical address (or logical blk), commit to GM."""
++    req = tl.program_id(0)
++    if req >= num_requests:
++        return
++
++    req_len = tl.load(seq_lens + req * len_stride).to(tl.int32)
++    RESIDUAL_TOKENS: tl.constexpr = COMPRESS_RATIO - 1
++    tail_offsets = tl.arange(0, COMPRESS_RATIO)
++
++    vis0 = tl.full((), 0, tl.int32)
++    vis1 = tl.full((), 0, tl.int32)
++    vis2 = tl.full((), 0, tl.int32)
++
++    for s in tl.static_range(U_Q):
++        row = req * U_Q + s
++        pos = tl.load(logical_positions + row * pos_stride).to(tl.int32)
++        cur_vis = tl.minimum(tl.maximum(pos + 1, 0), req_len)
++        tail_toks = tl.load(
++            compact_indices + row * indices_row_stride + (GROUPS + tail_offsets) * indices_col_stride,
++            tail_offsets < RESIDUAL_TOKENS,
++            other=-1,
++        ).to(tl.int32)
++        valid_tail = (tail_offsets < RESIDUAL_TOKENS) & (tail_toks >= 0) & (tail_toks < req_len)
++        tail_end = tl.max(tl.where(valid_tail, tail_toks + 1, 0), 0)
++        vis_s = tl.where(
++            tl.sum(valid_tail.to(tl.int32), 0) > 0,
++            tail_end,
++            (cur_vis // COMPRESS_RATIO) * COMPRESS_RATIO,
++        )
++        tl.store(vis_out + req * 4 + s, vis_s)
++        if s == 0:
++            vis0 = vis_s
++        elif s == 1:
++            vis1 = vis_s
++        else:
++            vis2 = vis_s
++
++    lanes = tl.arange(0, SORT_BLOCK)
++    STRIDE_PER_SLOT: tl.constexpr = GROUPS + 1  # 513
++    slot_id = lanes // STRIDE_PER_SLOT
++    local_col = lanes - slot_id * STRIDE_PER_SLOT
++
++    in_slot_range = slot_id < U_Q
++    safe_slot = tl.minimum(slot_id, U_Q - 1)
++    safe_row = req * U_Q + safe_slot
++    safe_col = tl.minimum(local_col, GROUPS - 1)
++
++    vis_lane = tl.where(safe_slot == 0, vis0, tl.where(safe_slot == 1, vis1, vis2))
++    full_blks = vis_lane // COMPRESS_RATIO
++    has_tail = (vis_lane - full_blks * COMPRESS_RATIO) > 0
++
++    raw_grp = tl.load(
++        compact_indices + safe_row * indices_row_stride + safe_col * indices_col_stride,
++        in_slot_range & (local_col < GROUPS),
++        other=-1,
++    ).to(tl.int32)
++    is_tail_slot = local_col == GROUPS
++    cand_blk = tl.where(is_tail_slot, full_blks, raw_grp)
++    cand_valid = in_slot_range & tl.where(
++        is_tail_slot,
++        has_tail & (full_blks >= 0),
++        (raw_grp >= 0) & (raw_grp < full_blks),
++    )
++
++    if USE_PHYS_ORDER:
++        logical_page = cand_blk >> 5
++        local_blk = cand_blk & 31
++        safe_page_col = tl.minimum(tl.maximum(logical_page, 0), bt_num_cols - 1)
++        phys_page = tl.load(
++            block_table + req * bt_row_stride + safe_page_col * bt_col_stride,
++            cand_valid & (logical_page >= 0) & (logical_page < bt_num_cols),
++            other=0,
++        ).to(tl.int32)
++        phys_blk = (phys_page << 5) | local_blk
++        # Pack (phys_blk * 1540 + lane_id): strictly monotonic in physical address -> reverse = 0%.
++        packed_bits = tl.where(
++            cand_valid,
++            (phys_blk * 1540 + lanes) + SORT_NORMAL_BIAS,
++            SORT_INVALID_BITS,
++        )
++        sorted_fp = tl.extra.cann.extension.sort(packed_bits.to(tl.float32, bitcast=True)[None, :], dim=1, descending=False)
++        sorted_bits = tl.reshape(sorted_fp, (SORT_BLOCK,)).to(tl.int32, bitcast=True)
++
++        sorted_valid = sorted_bits != SORT_INVALID_BITS
++        sorted_u = sorted_bits - SORT_NORMAL_BIAS
++        sorted_phys_blk = tl.where(sorted_valid, sorted_u // 1540, -1)
++        sorted_lane = tl.where(sorted_valid, sorted_u - sorted_phys_blk * 1540, 0)
++        sorted_slot = sorted_lane // STRIDE_PER_SLOT
++        sorted_col = sorted_lane - sorted_slot * STRIDE_PER_SLOT
++        sorted_bit = tl.where(sorted_valid, 1 << sorted_slot, 0)
++
++        # Recover logical block ID from original (sorted_slot, sorted_col)
++        s_vis = tl.where(sorted_slot == 0, vis0, tl.where(sorted_slot == 1, vis1, vis2))
++        s_full = s_vis // COMPRESS_RATIO
++        s_safe_col = tl.minimum(sorted_col, GROUPS - 1)
++        s_raw_grp = tl.load(
++            compact_indices + (req * U_Q + sorted_slot) * indices_row_stride + s_safe_col * indices_col_stride,
++            sorted_valid & (sorted_col < GROUPS),
++            other=-1,
++        ).to(tl.int32)
++        sorted_blk = tl.where(sorted_valid, tl.where(sorted_col == GROUPS, s_full, s_raw_grp), -1)
++
++        tl.store(sorted_key_out + req * SORT_BLOCK + lanes, sorted_phys_blk)
++        tl.store(sorted_blk_out + req * SORT_BLOCK + lanes, sorted_blk)
++        tl.store(sorted_bit_out + req * SORT_BLOCK + lanes, sorted_bit)
++    else:
++        packed_bits = tl.where(cand_valid, ((cand_blk << 2) | safe_slot) + SORT_NORMAL_BIAS, SORT_INVALID_BITS)
++        sorted_fp = tl.extra.cann.extension.sort(packed_bits.to(tl.float32, bitcast=True)[None, :], dim=1, descending=False)
++        sorted_bits = tl.reshape(sorted_fp, (SORT_BLOCK,)).to(tl.int32, bitcast=True)
++
++        sorted_valid = sorted_bits != SORT_INVALID_BITS
++        sorted_u = sorted_bits - SORT_NORMAL_BIAS
++        sorted_blk = tl.where(sorted_valid, sorted_u >> 2, -1)
++        sorted_bit = tl.where(sorted_valid, 1 << (sorted_u & 3), 0)
++
++        tl.store(sorted_key_out + req * SORT_BLOCK + lanes, sorted_blk)
++        tl.store(sorted_blk_out + req * SORT_BLOCK + lanes, sorted_blk)
++        tl.store(sorted_bit_out + req * SORT_BLOCK + lanes, sorted_bit)
++
++
++@triton.jit
++def _qsa_union_dedup_mask_q3_kernel(
++    sorted_key_in,
++    sorted_blk_in,
++    sorted_bit_in,
++    vis_in,
++    union_indices_out,
++    union_count_out,
++    exact_mask_out,
++    u_head_stride,
++    u_req_stride,
++    c_head_stride,
++    c_req_stride,
++    m_head_stride,
++    m_req_stride,
++    num_requests,
++    num_kv_heads: tl.constexpr,
++    U_Q: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    UNION_MAX_CAP: tl.constexpr,
++    SORT_BLOCK: tl.constexpr,
++):
++    """Pass 2: read GM-coherent sorted keys, deduplicate, and write union_indices + exact_mask without zero-init."""
++    req = tl.program_id(0)
++    if req >= num_requests:
++        return
++
++    vis0 = tl.load(vis_in + req * 4 + 0).to(tl.int32)
++    vis1 = tl.load(vis_in + req * 4 + 1).to(tl.int32)
++    vis2 = tl.load(vis_in + req * 4 + 2).to(tl.int32)
++
++    lanes = tl.arange(0, SORT_BLOCK)
++    base_off = req * SORT_BLOCK
++
++    my_key = tl.load(sorted_key_in + base_off + lanes).to(tl.int32)
++    my_blk = tl.load(sorted_blk_in + base_off + lanes).to(tl.int32)
++    my_bit = tl.load(sorted_bit_in + base_off + lanes).to(tl.int32)
++
++    prev_lanes = tl.maximum(lanes - 1, 0)
++    prev_key = tl.load(sorted_key_in + base_off + prev_lanes).to(tl.int32)
++
++    is_valid = my_key >= 0
++    is_new = is_valid & ((lanes == 0) | (my_key != prev_key))
++
++    out_idx = tl.cumsum(is_new.to(tl.int32), axis=0) - 1
++    u_cnt = tl.sum(is_new.to(tl.int32), axis=0)
++
++    n1_lanes = tl.minimum(lanes + 1, SORT_BLOCK - 1)
++    n2_lanes = tl.minimum(lanes + 2, SORT_BLOCK - 1)
++    n1_key = tl.load(sorted_key_in + base_off + n1_lanes).to(tl.int32)
++    n1_bit = tl.load(sorted_bit_in + base_off + n1_lanes).to(tl.int32)
++    n2_key = tl.load(sorted_key_in + base_off + n2_lanes).to(tl.int32)
++    n2_bit = tl.load(sorted_bit_in + base_off + n2_lanes).to(tl.int32)
++
++    merged_mask = my_bit
++    merged_mask = merged_mask | tl.where((lanes + 1 < SORT_BLOCK) & (n1_key == my_key), n1_bit, 0)
++    merged_mask = merged_mask | tl.where((lanes + 2 < SORT_BLOCK) & (n2_key == my_key), n2_bit, 0)
++
++    write_ok = is_new & (out_idx >= 0) & (out_idx < UNION_MAX_CAP)
++    tok_base = my_blk * COMPRESS_RATIO
++
++    for h in tl.static_range(num_kv_heads):
++        tl.store(union_count_out + h * c_head_stride + req * c_req_stride, u_cnt)
++        tl.store(
++            union_indices_out + h * u_head_stride + req * u_req_stride + out_idx,
++            my_blk,
++            mask=write_ok,
++        )
++        m_base = exact_mask_out + h * m_head_stride + req * m_req_stride + out_idx * COMPRESS_RATIO
++        for k in tl.static_range(COMPRESS_RATIO):
++            tok_pos = tok_base + k
++            c_mask = tl.where(tok_pos < vis0, 1, 0)
++            if U_Q >= 2:
++                c_mask = c_mask | tl.where(tok_pos < vis1, 2, 0)
++            if U_Q >= 3:
++                c_mask = c_mask | tl.where(tok_pos < vis2, 4, 0)
++            tl.store(m_base + k, merged_mask & c_mask, mask=write_ok)
++
++
++def prepare_qsa_mxfp4_union_inputs(
++    compact_indices: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    block_table: torch.Tensor,
++    num_kv_heads: int,
++    u_q: int,
++    q_scale: torch.Tensor | None = None,
++    use_phys_order: bool = True,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
++    """Build physical-page-sorted Union sparse indices, counts, exactMask, and reordered q_scale."""
++    num_requests = seq_lens.shape[0]
++    groups = compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS
++    device = compact_indices.device
++
++    sorted_key, sorted_blk, sorted_bit, vis_buf, union_indices, union_count, exact_mask = _get_union_workspace(
++        device, num_requests, num_kv_heads
++    )
++
++    _qsa_union_sort_q3_kernel[(num_requests,)](
++        compact_indices,
++        logical_positions,
++        seq_lens,
++        block_table,
++        sorted_key,
++        sorted_blk,
++        sorted_bit,
++        vis_buf,
++        compact_indices.stride(0),
++        compact_indices.stride(1),
++        logical_positions.stride(0),
++        seq_lens.stride(0),
++        block_table.stride(0),
++        block_table.stride(1),
++        block_table.shape[1],
++        num_requests,
++        U_Q=u_q,
++        GROUPS=groups,
++        COMPRESS_RATIO=GBSA_COMPRESS_RATIO,
++        SORT_BLOCK=_SORT_BLOCK,
++        SORT_NORMAL_BIAS=_SORT_NORMAL_BIAS,
++        SORT_INVALID_BITS=_SORT_INVALID_BITS,
++        USE_PHYS_ORDER=use_phys_order,
++    )
++
++    _qsa_union_dedup_mask_q3_kernel[(num_requests,)](
++        sorted_key,
++        sorted_blk,
++        sorted_bit,
++        vis_buf,
++        union_indices,
++        union_count,
++        exact_mask,
++        union_indices.stride(0),
++        union_indices.stride(1),
++        union_count.stride(0),
++        union_count.stride(1),
++        exact_mask.stride(0),
++        exact_mask.stride(1),
++        num_requests,
++        num_kv_heads=num_kv_heads,
++        U_Q=u_q,
++        COMPRESS_RATIO=GBSA_COMPRESS_RATIO,
++        UNION_MAX_CAP=UNION_MAX_CAPACITY_Q3,
++        SORT_BLOCK=_SORT_BLOCK,
++    )
++
++    reordered_q_scale = q_scale
++    if q_scale is not None:
++        num_q_heads = q_scale.shape[1]
++        group_size = num_q_heads // num_kv_heads
++        # Reorder [B*U_Q, num_q_heads, pairs, 2] -> [B, kv_heads, U_Q*group_size, pairs, 2]
++        reordered_q_scale = (
++            q_scale.view(torch.uint8)
++            .view(num_requests, u_q, num_kv_heads, group_size, *q_scale.shape[2:])
++            .permute(0, 2, 1, 3, *range(4, q_scale.ndim + 2))
++            .contiguous()
++            .view(q_scale.shape)
++            .view(q_scale.dtype)
++        )
++
++    return union_indices, union_count, exact_mask, reordered_q_scale
